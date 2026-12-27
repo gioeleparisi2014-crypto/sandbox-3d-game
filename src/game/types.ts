@@ -30,12 +30,39 @@ export type InteractionAction =
   | 'antagonize'
   | 'shove'
   | 'rob'
-  | 'lasso'
-  | 'dynamite';
+  | 'lasso';
 
 export type TimeOfDayPreset = 'noon' | 'sunset' | 'night';
 
-export type ActiveWeapon = 'revolver' | 'shotgun' | 'repeater' | 'lasso' | 'dynamite' | 'fists';
+export type ActiveWeapon = 'revolver' | 'shotgun' | 'repeater' | 'lasso' | 'fists';
+
+export type HatStyle = 'cap' | 'beanie' | 'helmet' | 'fedora' | 'none';
+
+export interface PlayerAppearance {
+  name: string;
+  coatColor: number;
+  shirtColor: number;
+  pantsColor: number;
+  skinColor: number;
+  hatStyle: HatStyle;
+  hatColor: number;
+  hasMask: boolean;
+  maskColor: number;
+  hasMustache: boolean;
+}
+
+export const DEFAULT_PLAYER_APPEARANCE: PlayerAppearance = {
+  name: 'The Drifter',
+  coatColor: 0x3b2a1e,
+  shirtColor: 0xddd1b8,
+  pantsColor: 0x262d38,
+  skinColor: 0xd4a07a,
+  hatStyle: 'cap',
+  hatColor: 0x2d2119,
+  hasMask: false,
+  maskColor: 0x181a1f,
+  hasMustache: true,
+};
 
 export interface MinimapBlip {
   x: number;
@@ -86,9 +113,8 @@ export interface GameHudState {
   ammo: number;
   maxAmmo: number;
   reloading: boolean;
-  dynamiteCount: number;
   money: number;
-  honor: number; // -100 (Outlaw) to +100 (Hero)
+  honor: number; // -100 (Wanted) to +100 (Clean)
   wantedLevel: number; // 0 to 5
   bounty: number;
   witnessActive: boolean;
@@ -96,6 +122,8 @@ export interface GameHudState {
   witnessLabel: string;
   ridingHorse: boolean;
   nearHorse: boolean;
+  vehicleLabel: string;
+  vehicleDamage: number;
   activeWeapon: ActiveWeapon;
   playerX: number;
   playerZ: number;
@@ -115,4 +143,7 @@ export interface GameHudState {
   damageFlash: number; // 0..1 flash
   playerDead: boolean;
   playerRagdolled: boolean;
+  deathFade: number; // 0..1 grayscale ramp for GTA 4 style death
+  customizeOpen: boolean;
+  appearance: PlayerAppearance;
 }

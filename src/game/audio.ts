@@ -283,6 +283,38 @@ export class FrontierAudio {
     src.stop(now + 1.5);
   }
 
+  public playCarCrash(severity = 1) {
+    if (this.muted || !this.ctx) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastImpactAt < 90) return;
+    this.lastImpactAt = nowMs;
+    const sev = Math.max(0.25, Math.min(1.5, severity));
+
+    // Heavy crunch from uploaded impact samples
+    this.playBuffer(sev > 0.85 ? 'heavyFall' : 'bodyDrop', Math.min(0.95, 0.55 * sev), 0.72 + Math.random() * 0.16);
+    if (sev > 0.95) {
+      this.playBuffer('explosion', Math.min(0.45, 0.24 * sev), 0.85, 0.65);
+    }
+
+    // Crisp metallic crumple burst
+    if (this.noiseBuffer) {
+      const now = this.ctx.currentTime;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1400, now);
+      filter.frequency.exponentialRampToValueAtTime(220, now + 0.28);
+      filter.Q.value = 1.4;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(Math.min(0.45, 0.22 * sev), now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+      src.connect(filter).connect(gain).connect(this.ctx.destination);
+      src.start(now);
+      src.stop(now + 0.34);
+    }
+  }
+
   public playLasso() {
     if (this.muted || !this.ctx || !this.noiseBuffer) return;
     const now = this.ctx.currentTime;

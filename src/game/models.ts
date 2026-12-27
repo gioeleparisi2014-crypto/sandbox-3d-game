@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { FrontierTextures } from './textures';
 import type { NpcProfile } from './npcData';
+import type { HatStyle, PlayerAppearance } from './types';
 import {
   buildVoxelHead,
   buildVoxelTorso,
@@ -48,12 +49,18 @@ export interface HorseRig {
   contactShadow: THREE.Mesh;
 }
 
-export function buildHatGroup(hatColor: number, isSheriff = false): THREE.Group {
+export function buildHatGroup(
+  hatColor: number,
+  isSheriff = false,
+  style: HatStyle = 'cap',
+): THREE.Group {
   const g = new THREE.Group();
+  if (style === 'none') return g;
+
   const capMat = new THREE.MeshStandardMaterial({
     color: hatColor,
-    roughness: 0.72,
-    metalness: 0.06,
+    roughness: style === 'helmet' ? 0.38 : 0.72,
+    metalness: style === 'helmet' ? 0.25 : 0.06,
   });
   const trimMat = new THREE.MeshStandardMaterial({
     color: isSheriff ? 0x3b82f6 : 0x181a1f,
@@ -61,25 +68,54 @@ export function buildHatGroup(hatColor: number, isSheriff = false): THREE.Group 
     metalness: isSheriff ? 0.6 : 0.1,
   });
 
-  // Modern cap dome / police tactical cap
-  const crown = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.11, 0.285), capMat);
-  crown.position.y = 0.055;
-  crown.castShadow = true;
-  g.add(crown);
+  if (style === 'beanie') {
+    const dome = new THREE.Mesh(new THREE.BoxGeometry(0.295, 0.14, 0.295), capMat);
+    dome.position.y = 0.07;
+    dome.castShadow = true;
+    const cuff = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.055, 0.31), trimMat);
+    cuff.position.y = 0.025;
+    cuff.castShadow = true;
+    g.add(dome, cuff);
+  } else if (style === 'helmet') {
+    const shell = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.17, 0.34), capMat);
+    shell.position.y = 0.065;
+    shell.castShadow = true;
+    const rim = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.035, 0.36), trimMat);
+    rim.position.y = 0.005;
+    const mount = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 0.04), trimMat);
+    mount.position.set(0, 0.095, 0.175);
+    g.add(shell, rim, mount);
+  } else if (style === 'fedora') {
+    const brim = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.024, 0.48), capMat);
+    brim.position.y = 0.012;
+    brim.castShadow = true;
+    const crown = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.15, 0.28), capMat);
+    crown.position.y = 0.085;
+    crown.castShadow = true;
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.27, 0.032, 0.29), trimMat);
+    band.position.y = 0.04;
+    g.add(brim, crown, band);
+  } else {
+    // Modern cap dome / police tactical cap
+    const crown = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.11, 0.285), capMat);
+    crown.position.y = 0.055;
+    crown.castShadow = true;
+    g.add(crown);
 
-  // Forward-facing visor bill (+Z)
-  const bill = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.024, 0.17), capMat);
-  bill.position.set(0, 0.015, 0.18);
-  bill.rotation.x = 0.12;
-  bill.castShadow = true;
-  g.add(bill);
+    // Forward-facing visor bill (+Z)
+    const bill = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.024, 0.17), capMat);
+    bill.position.set(0, 0.015, 0.18);
+    bill.rotation.x = 0.12;
+    bill.castShadow = true;
+    g.add(bill);
 
-  // Accent band / police badge emblem on front of cap
-  const band = new THREE.Mesh(new THREE.BoxGeometry(0.286, 0.024, 0.29), trimMat);
-  band.position.y = 0.02;
-  g.add(band);
+    // Accent band / police badge emblem on front of cap
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.286, 0.024, 0.29), trimMat);
+    band.position.y = 0.02;
+    g.add(band);
+  }
 
-  if (isSheriff) {
+  if (isSheriff && style === 'cap') {
     const emblem = new THREE.Mesh(
       new THREE.BoxGeometry(0.055, 0.048, 0.02),
       new THREE.MeshStandardMaterial({ color: 0xfacc15, metalness: 0.9, roughness: 0.2 }),
@@ -287,6 +323,7 @@ export function buildHumanoidRig(
   contactShadowTex: THREE.CanvasTexture,
   entityId: number,
   isPlayer = false,
+  appearance?: PlayerAppearance,
 ): HumanoidRig {
   const root = new THREE.Group();
   const bodyPivot = new THREE.Group();
@@ -418,7 +455,7 @@ export function buildHumanoidRig(
     headPivot.add(lEye, rEye);
 
     // Mustache
-    if (profile.hasMustache) {
+    if (profile.hasMustache && !appearance?.hasMask) {
       const stache = new THREE.Mesh(
         new THREE.BoxGeometry(0.14, 0.038, 0.035),
         new THREE.MeshStandardMaterial({ color: 0x2e2118, roughness: 0.92 }),
@@ -426,10 +463,23 @@ export function buildHumanoidRig(
       stache.position.set(0, 0.085, 0.135);
       headPivot.add(stache);
     }
+
+    // Tactical face mask / gaiter
+    if (appearance?.hasMask) {
+      const maskMat = new THREE.MeshStandardMaterial({ color: appearance.maskColor, roughness: 0.85 });
+      const mask = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.13, 0.30), maskMat);
+      mask.position.set(0, 0.068, 0.008);
+      mask.castShadow = true;
+      headPivot.add(mask);
+    }
   }
 
-  // Detachable Cowboy Hat
-  const hat = buildHatGroup(profile.hatColor, profile.role === 'sheriff');
+  // Detachable Headgear (Cap / Beanie / Helmet / Fedora / None)
+  const hat = buildHatGroup(
+    profile.hatColor,
+    profile.role === 'sheriff',
+    appearance?.hatStyle ?? 'cap',
+  );
   hat.position.y = 0.295;
   hat.userData = { npcId: entityId, zone: 'head', voxelKey: 'head' };
   headPivot.add(hat);
@@ -1073,57 +1123,84 @@ export function buildWindmill(x: number, y: number, z: number, _tex: FrontierTex
   return { group: g, blades };
 }
 
-export function buildCoveredWagon(x: number, y: number, z: number, rotY: number, _tex: FrontierTextures): THREE.Group {
-  // Modern parked sedan / patrol cruiser
-  const g = new THREE.Group();
-  g.position.set(x, y, z);
-  g.rotation.y = rotY;
-  const palette = [0x1f2937, 0xd1d5db, 0x991b1b, 0x1e3a8a];
-  const paintColor = palette[Math.abs(Math.round(x + z)) % palette.length];
-  const bodyMat = new THREE.MeshStandardMaterial({ color: paintColor, metalness: 0.55, roughness: 0.32 });
+export interface SedanRig {
+  root: THREE.Group;
+  bodyGroup: THREE.Group;
+  lowerMesh: THREE.Mesh;
+  cabinMesh: THREE.Mesh;
+  windowsMesh: THREE.Mesh;
+  paintMat: THREE.MeshStandardMaterial;
+  baseColorHex: number;
+  wheels: THREE.Object3D[];
+}
+
+export function buildSedanRig(
+  x: number,
+  y: number,
+  z: number,
+  rotY: number,
+): SedanRig {
+  const root = new THREE.Group();
+  root.position.set(x, y, z);
+  root.rotation.y = rotY;
+
+  const palette = [0x1f2937, 0xd1d5db, 0x991b1b, 0x1e3a8a, 0x065f46, 0x374151, 0xb45309];
+  const baseColorHex = palette[Math.abs(Math.round(x * 3 + z * 7)) % palette.length];
+  const paintMat = new THREE.MeshStandardMaterial({ color: baseColorHex, metalness: 0.55, roughness: 0.32 });
   const glassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.9, roughness: 0.15 });
   const tireMat = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.92 });
   const rimMat = new THREE.MeshStandardMaterial({ color: 0x9ca3af, metalness: 0.85, roughness: 0.25 });
-  const hlMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xe0f2fe, emissiveIntensity: 0.8 });
+  const hlMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xe0f2fe, emissiveIntensity: 0.85 });
   const tlMat = new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xb91c1c, emissiveIntensity: 0.9 });
 
-  const lower = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.68, 4.3), bodyMat);
-  lower.position.y = 0.72;
-  lower.castShadow = true;
-  lower.receiveShadow = true;
-  g.add(lower);
+  const bodyGroup = new THREE.Group();
+  root.add(bodyGroup);
 
-  const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.58, 2.2), bodyMat);
-  cabin.position.set(0, 1.32, -0.22);
-  cabin.castShadow = true;
-  g.add(cabin);
+  // Local origin centered vertically on collider box (halfHeight = 0.68 -> ground at y = -0.68)
+  const lowerMesh = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.68, 4.3), paintMat);
+  lowerMesh.position.y = 0.04;
+  lowerMesh.castShadow = true;
+  lowerMesh.receiveShadow = true;
+  bodyGroup.add(lowerMesh);
 
-  const windows = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.42, 2.02), glassMat);
-  windows.position.set(0, 1.31, -0.22);
-  g.add(windows);
+  const cabinMesh = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.58, 2.2), paintMat);
+  cabinMesh.position.set(0, 0.64, -0.22);
+  cabinMesh.castShadow = true;
+  bodyGroup.add(cabinMesh);
+
+  const windowsMesh = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.42, 2.02), glassMat);
+  windowsMesh.position.set(0, 0.63, -0.22);
+  bodyGroup.add(windowsMesh);
 
   for (const hx of [-0.66, 0.66]) {
     const hl = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.14, 0.08), hlMat);
-    hl.position.set(hx, 0.78, 2.16);
+    hl.position.set(hx, 0.1, 2.16);
     const tl = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.14, 0.08), tlMat);
-    tl.position.set(hx, 0.78, -2.16);
-    g.add(hl, tl);
+    tl.position.set(hx, 0.1, -2.16);
+    bodyGroup.add(hl, tl);
   }
 
+  const wheels: THREE.Object3D[] = [];
   for (const [wx, wz] of [
     [-0.96, 1.32],
     [0.96, 1.32],
     [-0.96, -1.32],
     [0.96, -1.32],
   ]) {
+    const wp = new THREE.Group();
+    wp.position.set(wx, -0.3, wz);
     const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.24, 12).rotateZ(Math.PI / 2), tireMat);
-    tire.position.set(wx, 0.38, wz);
     tire.castShadow = true;
     const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.26, 8).rotateZ(Math.PI / 2), rimMat);
-    rim.position.set(wx, 0.38, wz);
-    g.add(tire, rim);
+    wp.add(tire, rim);
+    root.add(wp);
+    wheels.push(wp);
   }
-  return g;
+  return { root, bodyGroup, lowerMesh, cabinMesh, windowsMesh, paintMat, baseColorHex, wheels };
+}
+
+export function buildCoveredWagon(x: number, y: number, z: number, rotY: number, _tex: FrontierTextures): THREE.Group {
+  return buildSedanRig(x, y + 0.68, z, rotY).root;
 }
 
 export function buildUrbanTree(heightScale = 1): THREE.Group {

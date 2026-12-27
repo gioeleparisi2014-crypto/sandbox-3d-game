@@ -4,19 +4,26 @@ import {
   ChevronUp,
   Crosshair,
   Eye,
-  Flame,
   Hand,
   RotateCcw,
-  ShieldAlert,
   Star,
   Sun,
   Sunset,
   Moon,
+  User,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { FrontierEngine } from './game/FrontierEngine';
-import type { ActiveWeapon, GameHudState, TimeOfDayPreset } from './game/types';
+import {
+  DEFAULT_PLAYER_APPEARANCE,
+  type ActiveWeapon,
+  type GameHudState,
+  type HatStyle,
+  type PlayerAppearance,
+  type TimeOfDayPreset,
+} from './game/types';
 
 const INITIAL_HUD: GameHudState = {
   started: false,
@@ -31,7 +38,6 @@ const INITIAL_HUD: GameHudState = {
   ammo: 15,
   maxAmmo: 15,
   reloading: false,
-  dynamiteCount: 8,
   money: 45,
   honor: 15,
   wantedLevel: 0,
@@ -41,6 +47,8 @@ const INITIAL_HUD: GameHudState = {
   witnessLabel: '',
   ridingHorse: false,
   nearHorse: false,
+  vehicleLabel: 'Car',
+  vehicleDamage: 0,
   activeWeapon: 'revolver',
   playerX: 0,
   playerZ: 18,
@@ -60,6 +68,9 @@ const INITIAL_HUD: GameHudState = {
   damageFlash: 0,
   playerDead: false,
   playerRagdolled: false,
+  deathFade: 0,
+  customizeOpen: false,
+  appearance: { ...DEFAULT_PLAYER_APPEARANCE },
 };
 
 const WEAPONS: { id: ActiveWeapon; label: string; key: string }[] = [
@@ -67,9 +78,27 @@ const WEAPONS: { id: ActiveWeapon; label: string; key: string }[] = [
   { id: 'shotgun', label: 'M870', key: '2' },
   { id: 'repeater', label: 'M4A1', key: '3' },
   { id: 'lasso', label: 'Grapple', key: '4' },
-  { id: 'dynamite', label: 'Frag', key: '5' },
-  { id: 'fists', label: 'Fists', key: '6' },
+  { id: 'fists', label: 'Fists', key: '5' },
 ];
+
+const HAT_STYLES: { id: HatStyle; label: string }[] = [
+  { id: 'cap', label: 'Cap' },
+  { id: 'beanie', label: 'Beanie' },
+  { id: 'helmet', label: 'Helmet' },
+  { id: 'fedora', label: 'Fedora' },
+  { id: 'none', label: 'None' },
+];
+
+const COAT_SWATCHES = [0x3b2a1e, 0x181a1f, 0x1e3a5f, 0x4b5320, 0x7f1d1d, 0x475569, 0xb45309, 0xd6d3d1];
+const SHIRT_SWATCHES = [0xddd1b8, 0xf8fafc, 0x1e293b, 0x991b1b, 0x0f766e, 0x1d4ed8];
+const PANTS_SWATCHES = [0x262d38, 0x14161a, 0x3f3a34, 0x4b5563, 0x312e81, 0x57534e];
+const SKIN_SWATCHES = [0xf1c29b, 0xd4a07a, 0xc68642, 0xa8704a, 0x7c4f31, 0x4b2e1e];
+const HAT_SWATCHES = [0x2d2119, 0x14161a, 0x1e3a8a, 0x7f1d1d, 0x365314, 0x94a3b8, 0xd97706];
+const MASK_SWATCHES = [0x181a1f, 0x7f1d1d, 0x1e3a5f, 0x3f4736, 0x475569, 0xe5e7eb];
+
+function toHex(color: number): string {
+  return `#${color.toString(16).padStart(6, '0')}`;
+}
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -96,8 +125,18 @@ export default function App() {
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#0d1117] text-[#e6edf3]">
-      {/* Dedicated WebGL Canvas Container */}
-      <div ref={mountRef} className="w-full h-full cursor-crosshair" />
+      {/* Dedicated WebGL Canvas Container (smooth GTA 4 black-and-white filter on death) */}
+      <div
+        ref={mountRef}
+        className="w-full h-full cursor-crosshair"
+        style={
+          hud.deathFade > 0.01
+            ? {
+                filter: `grayscale(${Math.round(hud.deathFade * 100)}%) contrast(${(1 + hud.deathFade * 0.22).toFixed(2)}) brightness(${(1 - hud.deathFade * 0.24).toFixed(2)})`,
+              }
+            : undefined
+        }
+      />
 
       {/* Slow-Mo focus tint overlay */}
       {hud.deadEyeActive && (
@@ -179,18 +218,34 @@ export default function App() {
                     : `Glock 19 ${hud.ammo}/${hud.maxAmmo}`}
             </span>
             <span aria-hidden="true" className="text-[#64748b]">·</span>
-            <span>Frag {hud.dynamiteCount}</span>
-            <span aria-hidden="true" className="text-[#64748b]">·</span>
             <span>
               Citizens {hud.npcAliveCount}/{hud.npcTotalCount}
             </span>
+            {hud.ridingHorse && (
+              <>
+                <span aria-hidden="true" className="text-[#64748b]">·</span>
+                <span className={hud.vehicleDamage > 60 ? 'text-[#f87171]' : 'text-[#fbbf24]'}>
+                  {hud.vehicleLabel} {hud.speed} mph{hud.vehicleDamage > 0 ? ` · ${hud.vehicleDamage}% DMG` : ''}
+                </span>
+              </>
+            )}
           </div>
         </div>
       )}
 
-      {/* Top-Right Wanted / Bounty & Witness Bar */}
+      {/* Top-Right Customize, Wanted / Bounty & Witness Bar */}
       {hud.started && (
         <div className="pointer-events-none absolute top-4 right-5 z-20 flex flex-col items-end gap-2">
+          {!hud.playerDead && (
+            <button
+              onClick={() => engineRef.current?.toggleCustomizeOpen()}
+              className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-[#0f1318]/90 hover:bg-[#1e293b] border border-[#334155] text-[#e2e8f0] cursor-pointer transition-colors"
+              title="Customize Character [C]"
+            >
+              <User className="w-3.5 h-3.5 text-[#60a5fa]" />
+              <span>Customize [C]</span>
+            </button>
+          )}
           {hud.wantedLevel > 0 && (
             <div className="bg-[#181214]/94 border border-[#dc2626] px-3.5 py-2 rounded-md text-right">
               <div className="flex items-center justify-end gap-1.5 text-[#fecaca] text-xs font-bold tracking-wider">
@@ -408,10 +463,10 @@ export default function App() {
         </div>
       )}
 
-      {/* ATV Mount Prompt */}
+      {/* Vehicle Drive Prompt */}
       {hud.started && hud.nearHorse && !hud.targetNpc && (
         <div className="pointer-events-none absolute bottom-[96px] left-1/2 -translate-x-1/2 z-20 bg-[#0f1318]/94 border border-[#334155] px-4 py-1.5 rounded-md text-sm text-[#f1f5f9]">
-          Press <span className="font-bold text-[#fb923c]">[E]</span> to Ride ATV
+          Press <span className="font-bold text-[#fb923c]">[E]</span> to Drive {hud.vehicleLabel}
         </div>
       )}
 
@@ -440,7 +495,6 @@ export default function App() {
                         : 'bg-[#1a222c] text-[#cbd5e1] hover:bg-[#24303e]'
                     }`}
                   >
-                    {w.id === 'dynamite' && <Flame className="w-3 h-3" />}
                     {w.id === 'fists' && <Hand className="w-3 h-3" />}
                     <span>
                       [{w.key}] {w.label}
@@ -545,36 +599,230 @@ export default function App() {
       {/* Quiet bottom-right control hint */}
       {hud.started && (
         <div className="pointer-events-none hidden lg:flex flex-col items-end gap-0.5 absolute bottom-5 right-5 z-20 text-[11px] text-[#cbd5e1]/85 tracking-wide drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
-          <span>WASD Move · Mouse Look (Esc Unlock)</span>
-          <span>Click Fire · Right-Click Aim · V Frag</span>
-          <span>E Ride ATV · B Ragdoll · Shift Sprint</span>
+          <span>WASD Move / Drive · Space Jump / Drift</span>
+          <span>Click Fire · Right-Click Aim · E Enter/Exit Car</span>
+          <span>B Ragdoll · C Customize · Shift Sprint/Boost</span>
         </div>
       )}
 
-      {/* Player Down Overlay */}
+      {/* GTA 4 Style Black & White WASTED Overlay */}
       {hud.playerDead && (
-        <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center bg-[#180a0a]/60">
-          <div className="flex items-center gap-2 font-western-display text-4xl font-bold tracking-widest text-[#fee2e2]">
-            <ShieldAlert className="w-9 h-9 text-[#ef4444]" />
-            <span>WASTED</span>
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/25 pointer-events-none">
+          <div
+            className="flex flex-col items-center transition-opacity duration-500"
+            style={{ opacity: Math.min(1, hud.deathFade * 1.35) }}
+          >
+            <div className="px-10 py-3 border-y border-white/35 bg-black/65">
+              <div className="font-western-display text-6xl md:text-7xl font-bold tracking-[0.22em] text-[#f1f5f9] drop-shadow-[0_4px_20px_rgba(0,0,0,0.95)] pl-[0.22em]">
+                WASTED
+              </div>
+            </div>
+            <div className="text-xs uppercase tracking-[0.28em] text-[#cbd5e1] mt-3 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]">
+              {hud.appearance.name} went down
+            </div>
+            <button
+              onClick={() => engineRef.current?.respawnNow()}
+              className="pointer-events-auto mt-5 px-6 py-2 rounded-md bg-white/90 hover:bg-white text-[#0f172a] text-xs font-bold uppercase tracking-widest shadow-lg transition-colors cursor-pointer"
+            >
+              Respawn Now [R]
+            </button>
           </div>
-          <div className="text-base text-[#fecaca] mt-2">
-            Respawning in Red Mesa Downtown…
+        </div>
+      )}
+
+      {/* Live Player Customization Panel */}
+      {hud.customizeOpen && (
+        <div
+          className="absolute top-16 right-5 bottom-16 w-[300px] z-50 flex flex-col rounded-lg bg-[#0f1318]/96 border border-[#334155] shadow-[0_12px_36px_rgba(0,0,0,0.75)] overflow-hidden"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between px-4 py-3 border-b border-[#1e293b]">
+            <div className="flex items-center gap-2 text-sm font-bold tracking-wide text-[#f8fafc]">
+              <User className="w-4 h-4 text-[#60a5fa]" />
+              <span>Customize Player</span>
+            </div>
+            <button
+              onClick={() => engineRef.current?.setCustomizeOpen(false)}
+              className="p-1 rounded hover:bg-[#1e293b] text-[#94a3b8] hover:text-white cursor-pointer"
+              aria-label="Close customize panel"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto px-4 py-3 space-y-4 text-xs">
+            {/* Name */}
+            <div>
+              <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1">
+                Name
+              </label>
+              <input
+                type="text"
+                maxLength={20}
+                value={hud.appearance.name}
+                onChange={(e) =>
+                  engineRef.current?.setPlayerAppearance({
+                    ...hud.appearance,
+                    name: e.target.value,
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-[#1a202c] border border-[#334155] text-[#f8fafc] text-xs focus:outline-none focus:border-[#3b82f6]"
+              />
+            </div>
+
+            {/* Headgear Style */}
+            <div>
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1.5">
+                Headgear
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {HAT_STYLES.map((h) => (
+                  <button
+                    key={h.id}
+                    onClick={() =>
+                      engineRef.current?.setPlayerAppearance({
+                        ...hud.appearance,
+                        hatStyle: h.id,
+                      })
+                    }
+                    className={`py-1.5 rounded text-[10px] font-semibold border cursor-pointer transition-colors ${
+                      hud.appearance.hatStyle === h.id
+                        ? 'bg-[#2563eb] border-[#60a5fa] text-white'
+                        : 'bg-[#1a202c] border-[#334155] text-[#cbd5e1] hover:bg-[#273142]'
+                    }`}
+                  >
+                    {h.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Color Swatches */}
+            {(
+              [
+                { label: 'Jacket', key: 'coatColor', list: COAT_SWATCHES },
+                { label: 'Shirt', key: 'shirtColor', list: SHIRT_SWATCHES },
+                { label: 'Pants', key: 'pantsColor', list: PANTS_SWATCHES },
+                { label: 'Skin Tone', key: 'skinColor', list: SKIN_SWATCHES },
+                { label: 'Hat Color', key: 'hatColor', list: HAT_SWATCHES },
+              ] as { label: string; key: keyof PlayerAppearance; list: number[] }[]
+            ).map((row) => (
+              <div key={row.key}>
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1.5">
+                  {row.label}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {row.list.map((c) => {
+                    const active = hud.appearance[row.key] === c;
+                    return (
+                      <button
+                        key={c}
+                        onClick={() =>
+                          engineRef.current?.setPlayerAppearance({
+                            ...hud.appearance,
+                            [row.key]: c,
+                          })
+                        }
+                        className={`w-6 h-6 rounded border-2 cursor-pointer transition-transform ${
+                          active ? 'border-[#60a5fa] scale-110' : 'border-[#334155]'
+                        }`}
+                        style={{ backgroundColor: toHex(c) }}
+                        aria-label={`${row.label} ${toHex(c)}`}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+
+            {/* Toggles */}
+            <div className="space-y-2 pt-1 border-t border-[#1e293b]">
+              <button
+                onClick={() =>
+                  engineRef.current?.setPlayerAppearance({
+                    ...hud.appearance,
+                    hasMask: !hud.appearance.hasMask,
+                  })
+                }
+                className={`w-full flex items-center justify-between px-3 py-2 rounded border text-xs font-semibold cursor-pointer ${
+                  hud.appearance.hasMask
+                    ? 'bg-[#1e3a8a]/50 border-[#3b82f6] text-[#eff6ff]'
+                    : 'bg-[#1a202c] border-[#334155] text-[#cbd5e1]'
+                }`}
+              >
+                <span>Face Mask</span>
+                <span>{hud.appearance.hasMask ? 'ON' : 'OFF'}</span>
+              </button>
+
+              {hud.appearance.hasMask && (
+                <div className="flex flex-wrap gap-1.5 pl-1">
+                  {MASK_SWATCHES.map((c) => (
+                    <button
+                      key={c}
+                      onClick={() =>
+                        engineRef.current?.setPlayerAppearance({
+                          ...hud.appearance,
+                          maskColor: c,
+                        })
+                      }
+                      className={`w-6 h-6 rounded border-2 cursor-pointer ${
+                        hud.appearance.maskColor === c ? 'border-[#60a5fa] scale-110' : 'border-[#334155]'
+                      }`}
+                      style={{ backgroundColor: toHex(c) }}
+                    />
+                  ))}
+                </div>
+              )}
+
+              <button
+                onClick={() =>
+                  engineRef.current?.setPlayerAppearance({
+                    ...hud.appearance,
+                    hasMustache: !hud.appearance.hasMustache,
+                  })
+                }
+                className={`w-full flex items-center justify-between px-3 py-2 rounded border text-xs font-semibold cursor-pointer ${
+                  hud.appearance.hasMustache
+                    ? 'bg-[#1e3a8a]/50 border-[#3b82f6] text-[#eff6ff]'
+                    : 'bg-[#1a202c] border-[#334155] text-[#cbd5e1]'
+                }`}
+              >
+                <span>Mustache</span>
+                <span>{hud.appearance.hasMustache ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5 border-t border-[#1e293b] flex items-center justify-between gap-2">
+            <button
+              onClick={() =>
+                engineRef.current?.setPlayerAppearance({ ...DEFAULT_PLAYER_APPEARANCE })
+              }
+              className="px-3 py-1.5 rounded text-xs font-semibold bg-[#1a202c] hover:bg-[#273142] border border-[#334155] text-[#cbd5e1] cursor-pointer"
+            >
+              Reset
+            </button>
+            <button
+              onClick={() => engineRef.current?.setCustomizeOpen(false)}
+              className="px-4 py-1.5 rounded text-xs font-bold bg-[#2563eb] hover:bg-[#3b82f6] text-white cursor-pointer"
+            >
+              Done
+            </button>
           </div>
         </div>
       )}
 
       {/* Start Overlay directly over live animated 3D Red Mesa City */}
-      {!hud.started && (
+      {!hud.started && !hud.customizeOpen && (
         <div className="absolute inset-0 z-40 start-scrim flex flex-col items-center justify-center text-center px-6">
           <h1 className="font-western-display text-5xl md:text-6xl font-bold tracking-tight text-[#f8fafc] drop-shadow-[0_4px_18px_rgba(0,0,0,0.8)]">
             Red Mesa City
           </h1>
           <p className="text-base md:text-lg text-[#cbd5e1] max-w-xl mt-3 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)]">
-            A modern 3D urban physics sandbox powered by Rapier3D. Test Glock 19, M870, M4A1, frag grenades, grapple cable, and ATV stunts against reactive citizens, police, and gangsters.
+            A vast modern 3D urban physics sandbox powered by Rapier3D. Drive real raycast-suspension cars, customize your character, and test Glock 19, M870, M4A1, and grapple cable.
           </p>
 
-          <div className="mt-7 flex items-center gap-3">
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
             <button
               disabled={hud.loading}
               onClick={() => engineRef.current?.start()}
@@ -582,24 +830,28 @@ export default function App() {
             >
               {hud.loading ? hud.loadingText || 'Loading…' : 'Enter Red Mesa'}
             </button>
+            <button
+              disabled={hud.loading}
+              onClick={() => engineRef.current?.setCustomizeOpen(true)}
+              className="flex items-center gap-2 px-6 py-3 rounded-md font-western-display text-base font-bold tracking-wide bg-[#0f1318]/90 hover:bg-[#1e293b] disabled:opacity-60 text-[#f1f5f9] border border-[#475569] shadow-[0_8px_24px_rgba(0,0,0,0.55)] transition-colors cursor-pointer"
+            >
+              <User className="w-4 h-4 text-[#60a5fa]" />
+              <span>Customize</span>
+            </button>
           </div>
 
           <div className="mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs text-[#cbd5e1]/90 tracking-wide">
-            <span>WASD Move</span>
+            <span>WASD Move / Drive</span>
             <span aria-hidden="true">·</span>
-            <span>G Greet</span>
+            <span>E Drive Car / ATV</span>
             <span aria-hidden="true">·</span>
-            <span>T Antagonize</span>
+            <span>Space Jump / Drift</span>
             <span aria-hidden="true">·</span>
-            <span>F Shove</span>
+            <span>C Customize</span>
             <span aria-hidden="true">·</span>
-            <span>Q Grapple</span>
-            <span aria-hidden="true">·</span>
-            <span>V Frag</span>
+            <span>B Ragdoll</span>
             <span aria-hidden="true">·</span>
             <span>X Slow-Mo</span>
-            <span aria-hidden="true">·</span>
-            <span>E ATV</span>
           </div>
         </div>
       )}

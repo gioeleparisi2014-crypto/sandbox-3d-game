@@ -22,7 +22,7 @@ import {
   buildFrontierBuilding,
   buildWaterTower,
   buildWindmill,
-  buildCoveredWagon,
+  buildSedanRig,
   buildUrbanTree,
   buildSkyscraper,
   buildShippingContainer,
@@ -33,34 +33,65 @@ import {
   buildRevolverGroup,
   type HumanoidRig,
   type HorseRig,
+  type SedanRig,
   type BuildingColliderDef,
 } from './models';
 import { NPC_PROFILES, pickLine, type NpcProfile } from './npcData';
-import type {
-  ActiveWeapon,
-  GameHudState,
-  HitZone,
-  HudNotification,
-  InteractionAction,
-  MinimapBlip,
-  NpcState,
-  SpeechBubbleView,
-  TargetNpcHud,
-  TimeOfDayPreset,
+import {
+  DEFAULT_PLAYER_APPEARANCE,
+  type ActiveWeapon,
+  type GameHudState,
+  type HitZone,
+  type HudNotification,
+  type InteractionAction,
+  type MinimapBlip,
+  type NpcState,
+  type PlayerAppearance,
+  type SpeechBubbleView,
+  type TargetNpcHud,
+  type TimeOfDayPreset,
 } from './types';
 
 interface DynamicProp {
   mesh: THREE.Object3D;
   body: RAPIER.RigidBody;
-  kind: 'crate' | 'barrel' | 'tnt' | 'hay' | 'hat' | 'gun' | 'debris';
-  exploded?: boolean;
+  kind: 'hat' | 'gun' | 'debris';
   life?: number;
 }
 
-interface ActiveDynamite {
-  mesh: THREE.Group;
+interface PhysicsVehicle {
+  id: number;
+  kind: 'atv' | 'sedan';
+  label: string;
+  root: THREE.Group;
   body: RAPIER.RigidBody;
-  fuse: number;
+  chassisCollider: RAPIER.Collider;
+  controller: RAPIER.DynamicRayCastVehicleController;
+  wheelConn: { x: number; y: number; z: number }[];
+  wheelRadius: number;
+  suspRest: number;
+  steerAngle: number;
+  mass: number;
+  halfW: number;
+  halfH: number;
+  halfL: number;
+  maxSpeed: number;
+  boostSpeed: number;
+  engineForce: number;
+  maxBrake: number;
+  wheels: THREE.Object3D[];
+  steerPivot?: THREE.Object3D;
+  sedanRig?: SedanRig;
+  atvRig?: HorseRig;
+  damage: number;
+  smokeTimer: number;
+  crashCooldown: number;
+  prevVel: THREE.Vector3;
+  hasPrevVel: boolean;
+  homePos: THREE.Vector3;
+  homeYaw: number;
+  speed: number;
+  whistleTarget: boolean;
 }
 
 interface ParticleItem {
@@ -112,6 +143,7 @@ interface NpcEntity {
   hasPrevVel: boolean;
   impactAccum: number;
   impactCooldown: number;
+  swearCooldown: number;
 }
 
 interface VoxelGoreItem {
@@ -143,16 +175,33 @@ const _desiredCamPos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
+const APPEARANCE_STORAGE_KEY = 'red_mesa_player_appearance_v1';
+
+function loadPlayerAppearance(): PlayerAppearance {
+  try {
+    const raw = localStorage.getItem(APPEARANCE_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PLAYER_APPEARANCE };
+    const parsed = JSON.parse(raw) as Partial<PlayerAppearance>;
+    return {
+      ...DEFAULT_PLAYER_APPEARANCE,
+      ...parsed,
+      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.slice(0, 20) : DEFAULT_PLAYER_APPEARANCE.name,
+    };
+  } catch {
+    return { ...DEFAULT_PLAYER_APPEARANCE };
+  }
+}
+
 const PLAYER_PROFILE: NpcProfile = {
-  name: 'The Drifter',
+  name: DEFAULT_PLAYER_APPEARANCE.name,
   role: 'drifter',
-  coatColor: 0x3b2a1e,
-  shirtColor: 0xddd1b8,
-  pantsColor: 0x262d38,
-  hatColor: 0x2d2119,
-  skinColor: 0xd4a07a,
-  bandanaColor: 0x8b2c20,
-  hasMustache: true,
+  coatColor: DEFAULT_PLAYER_APPEARANCE.coatColor,
+  shirtColor: DEFAULT_PLAYER_APPEARANCE.shirtColor,
+  pantsColor: DEFAULT_PLAYER_APPEARANCE.pantsColor,
+  hatColor: DEFAULT_PLAYER_APPEARANCE.hatColor,
+  skinColor: DEFAULT_PLAYER_APPEARANCE.skinColor,
+  bandanaColor: null,
+  hasMustache: DEFAULT_PLAYER_APPEARANCE.hasMustache,
   bravery: 1,
   temper: 0.5,
   armed: true,
@@ -170,13 +219,15 @@ export class FrontierEngine {
 
   private rapierWorld!: RAPIER.World;
   private playerBody!: RAPIER.RigidBody;
+  private playerCollider!: RAPIER.Collider;
   private playerRig!: HumanoidRig;
+  private vehicles: PhysicsVehicle[] = [];
+  private activeVehicle: PhysicsVehicle | null = null;
+  private atvVehicle: PhysicsVehicle | null = null;
   private horseRig!: HorseRig;
   private horsePos = new THREE.Vector3(-4.5, 0, 4.2);
   private horseYaw = Math.PI * 0.15;
   private horseSpeed = 0;
-  private horseWalkCycle = 0;
-  private horseWhistleTarget = false;
   private ridingHorse = false;
 
   private playerYaw = Math.PI;
@@ -204,7 +255,6 @@ export class FrontierEngine {
   private reloading = false;
   private reloadTimer = 0;
   private fireCooldown = 0;
-  private dynamiteCount = 8;
   private money = 45;
   private honor = 15;
   private wantedLevel = 0;
@@ -217,6 +267,10 @@ export class FrontierEngine {
   private shakeIntensity = 0;
   private playerDead = false;
   private playerRespawnTimer = 0;
+  private deathFade = 0;
+  private deathOrbitAngle = 0;
+  private customizeOpen = false;
+  private playerAppearance: PlayerAppearance = loadPlayerAppearance();
   private playerRagdoll: ArticulatedRagdoll | null = null;
   private prevPlayerVy = 0;
   private playerWasGrounded = true;
@@ -229,7 +283,6 @@ export class FrontierEngine {
   private npcs: NpcEntity[] = [];
   private hitMeshes: THREE.Object3D[] = [];
   private props: DynamicProp[] = [];
-  private activeDynamites: ActiveDynamite[] = [];
   private particlePool: ParticleItem[] = [];
   private voxelPool: VoxelGoreItem[] = [];
   private splatterPool: GroundSplatterItem[] = [];
@@ -262,11 +315,6 @@ export class FrontierEngine {
   private raycaster = new THREE.Raycaster();
   private muzzleLight!: THREE.PointLight;
   private muzzleFlashTimer = 0;
-  private dynamiteLight!: THREE.PointLight;
-  private dynamiteStickGeo!: THREE.SphereGeometry;
-  private dynamiteStickMat!: THREE.MeshStandardMaterial;
-  private dynamiteSparkGeo!: THREE.SphereGeometry;
-  private dynamiteSparkMat!: THREE.MeshBasicMaterial;
   private particleGeo!: THREE.DodecahedronGeometry;
   private voxelGeo!: THREE.BoxGeometry;
   private splatterGeo!: THREE.BoxGeometry;
@@ -365,7 +413,7 @@ export class FrontierEngine {
     }
 
     const alive = this.npcs.filter((n) => n.state !== 'dead').length;
-    const hDist = Math.hypot(this.horsePos.x - pPos.x, this.horsePos.z - pPos.z);
+    const nearestVeh = !this.activeVehicle ? this.findNearestVehicle(pPos.x, pPos.z, 5.2) : null;
 
     this.onHudUpdate({
       started: this.started,
@@ -380,7 +428,6 @@ export class FrontierEngine {
       ammo: this.ammo,
       maxAmmo: this.maxAmmo,
       reloading: this.reloading,
-      dynamiteCount: this.dynamiteCount,
       money: this.money,
       honor: Math.round(this.honor),
       wantedLevel: this.wantedLevel,
@@ -388,14 +435,16 @@ export class FrontierEngine {
       witnessActive: !!this.witnessNpc && this.witnessNpc.state === 'witness',
       witnessProgress: this.witnessProgress,
       witnessLabel: this.witnessNpc ? `${this.witnessNpc.profile.name.split(' ')[0]} reporting crime` : '',
-      ridingHorse: this.ridingHorse,
-      nearHorse: !this.ridingHorse && hDist < 4.5,
+      ridingHorse: !!this.activeVehicle,
+      nearHorse: !!nearestVeh,
+      vehicleLabel: this.activeVehicle ? this.activeVehicle.label : nearestVeh ? nearestVeh.label : 'Car',
+      vehicleDamage: this.activeVehicle ? Math.round(this.activeVehicle.damage) : 0,
       activeWeapon: this.activeWeapon,
       playerX: pPos.x,
       playerZ: pPos.z,
       playerYaw: this.cameraYaw,
       regionName: getRegionName(pPos.x, pPos.z),
-      speed: this.ridingHorse ? Math.abs(Math.round(this.horseSpeed * 2.2)) : 0,
+      speed: this.activeVehicle ? Math.abs(Math.round(this.activeVehicle.speed * 2.237)) : 0,
       npcAliveCount: alive,
       npcTotalCount: this.npcs.length,
       timePreset: this.timePreset,
@@ -409,6 +458,9 @@ export class FrontierEngine {
       damageFlash: this.damageFlash,
       playerDead: this.playerDead,
       playerRagdolled: this.playerRagdoll !== null,
+      deathFade: this.deathFade,
+      customizeOpen: this.customizeOpen,
+      appearance: { ...this.playerAppearance },
     });
   }
 
@@ -497,14 +549,6 @@ export class FrontierEngine {
     this.muzzleLight = new THREE.PointLight(0xffb84d, 0, 14, 2);
     this.scene.add(this.muzzleLight);
 
-    // Pre-allocate single persistent frag grenade light + shared body/LED/particle resources
-    // Prevents WebGL PBR shader recompilation and GC lag spikes on throw/detonation
-    this.dynamiteLight = new THREE.PointLight(0xff4422, 0, 8, 2);
-    this.scene.add(this.dynamiteLight);
-    this.dynamiteStickGeo = new THREE.SphereGeometry(0.145, 10, 8);
-    this.dynamiteStickMat = new THREE.MeshStandardMaterial({ color: 0x4b5838, roughness: 0.62, metalness: 0.25 });
-    this.dynamiteSparkGeo = new THREE.SphereGeometry(0.04, 6, 6);
-    this.dynamiteSparkMat = new THREE.MeshBasicMaterial({ color: 0xff3b2f });
     this.particleGeo = new THREE.DodecahedronGeometry(1, 0);
     for (let i = 0; i < 96; i++) {
       const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0 });
@@ -736,6 +780,7 @@ export class FrontierEngine {
     const wm = buildWindmill(26, groundHeightAt(26, -28), -28, this.textures);
     this.scene.add(wm.group);
     this.windmillBlades = wm.blades;
+    this.addStaticBoxCollider(26, groundHeightAt(26, -28) + 6.0, -28, 1.35, 6.0, 1.35);
 
     // Modern Financial Skyline District (north) + outer towers
     const towerSpecs: [number, number, number, number, number, number, number][] = [
@@ -805,11 +850,16 @@ export class FrontierEngine {
       lampCoords.push([x, -8.8], [x, 8.8]);
     }
     for (const [lx, lz] of lampCoords) {
-      const hp = buildHitchingPost(lx, groundHeightAt(lx, lz), lz, 0, this.textures);
+      const ly = groundHeightAt(lx, lz);
+      const hp = buildHitchingPost(lx, ly, lz, 0, this.textures);
       this.scene.add(hp);
+      const poleBody = this.rapierWorld.createRigidBody(
+        RAPIER.RigidBodyDesc.fixed().setTranslation(lx, ly + 2.6, lz),
+      );
+      this.rapierWorld.createCollider(RAPIER.ColliderDesc.cylinder(2.6, 0.16).setFriction(0.6), poleBody);
     }
 
-    // Parked modern sedans & cruisers across Downtown, Plaza, and Boulevards
+    // Real Rapier3D dynamic driveable & crashable cars across Downtown, Plaza, and Boulevards!
     const parkedCars: [number, number, number][] = [
       [22, 4, 0.35],
       [-23, -18, 1.1],
@@ -830,9 +880,7 @@ export class FrontierEngine {
       [-148, -5.0, -Math.PI / 2],
     ];
     for (const [wx, wz, rot] of parkedCars) {
-      const wy = groundHeightAt(wx, wz);
-      this.scene.add(buildCoveredWagon(wx, wy, wz, rot, this.textures));
-      this.addStaticBoxCollider(wx, wy + 1.0, wz, 1.25, 1.0, 2.0);
+      this.spawnSedanVehicle(wx, wz, rot);
     }
 
     // Concrete jersey road barriers framing Downtown & Industrial Yard
@@ -852,17 +900,23 @@ export class FrontierEngine {
       this.addStaticBoxCollider(bx, by + 0.5, bz, 1.4, 0.5, 0.4);
     }
 
-    // Burn barrels in the Industrial Freight Yard & Westside Park edge
-    const barrelEast = buildCampfire(86, groundHeightAt(86, -26), -26);
+    // Burn barrels in the Industrial Freight Yard & Westside Park edge (with real colliders)
+    const barrelEastY = groundHeightAt(86, -26);
+    const barrelEast = buildCampfire(86, barrelEastY, -26);
     this.scene.add(barrelEast.group);
     this.campfireLight = barrelEast.light;
     this.campfireFlames = barrelEast.flames;
+    const ebBody = this.rapierWorld.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(86, barrelEastY + 0.55, -26));
+    this.rapierWorld.createCollider(RAPIER.ColliderDesc.cylinder(0.55, 0.48), ebBody);
 
-    const parkBarrel = buildCampfire(-78, groundHeightAt(-78, 52), 52);
+    const parkBarrelY = groundHeightAt(-78, 52);
+    const parkBarrel = buildCampfire(-78, parkBarrelY, 52);
     this.scene.add(parkBarrel.group);
     this.campfireFlames.push(...parkBarrel.flames);
+    const pbBody = this.rapierWorld.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(-78, parkBarrelY + 0.55, 52));
+    this.rapierWorld.createCollider(RAPIER.ColliderDesc.cylinder(0.55, 0.48), pbBody);
 
-    // Urban leafy street trees & Westside Park forest (zero cacti!)
+    // Urban leafy street trees & Westside Park forest (with real trunk colliders!)
     for (let i = 0; i < 155; i++) {
       const angle = i * 2.39996;
       const dist = i < 42
@@ -879,6 +933,14 @@ export class FrontierEngine {
       tree.position.set(x, y - 0.08, z);
       tree.rotation.y = angle;
       this.scene.add(tree);
+
+      const tBody = this.rapierWorld.createRigidBody(
+        RAPIER.RigidBodyDesc.fixed().setTranslation(x, y + 1.4 * scale, z),
+      );
+      this.rapierWorld.createCollider(
+        RAPIER.ColliderDesc.cylinder(1.4 * scale, 0.28 * scale).setFriction(0.6),
+        tBody,
+      );
     }
 
     // Lush green park hedges / bushes via fast InstancedMesh
@@ -916,8 +978,26 @@ export class FrontierEngine {
     this.scene.add(this.lassoLine);
   }
 
+  private syncProfileFromAppearance() {
+    PLAYER_PROFILE.name = this.playerAppearance.name;
+    PLAYER_PROFILE.coatColor = this.playerAppearance.coatColor;
+    PLAYER_PROFILE.shirtColor = this.playerAppearance.shirtColor;
+    PLAYER_PROFILE.pantsColor = this.playerAppearance.pantsColor;
+    PLAYER_PROFILE.skinColor = this.playerAppearance.skinColor;
+    PLAYER_PROFILE.hatColor = this.playerAppearance.hatColor;
+    PLAYER_PROFILE.hasMustache = this.playerAppearance.hasMustache;
+    PLAYER_PROFILE.bandanaColor = this.playerAppearance.hasMask ? this.playerAppearance.maskColor : null;
+  }
+
   private spawnPlayer() {
-    this.playerRig = buildHumanoidRig(PLAYER_PROFILE, this.textures.contactShadow, -1, true);
+    this.syncProfileFromAppearance();
+    this.playerRig = buildHumanoidRig(
+      PLAYER_PROFILE,
+      this.textures.contactShadow,
+      -1,
+      true,
+      this.playerAppearance,
+    );
     this.scene.add(this.playerRig.root);
 
     const startY = groundHeightAt(0, 18) + 1.1;
@@ -929,102 +1009,296 @@ export class FrontierEngine {
     const col = RAPIER.ColliderDesc.capsule(0.45, 0.42)
       .setFriction(0.1)
       .setMass(75);
-    this.rapierWorld.createCollider(col, this.playerBody);
+    this.playerCollider = this.rapierWorld.createCollider(col, this.playerBody);
+    this.playerRig.root.position.set(0, groundHeightAt(0, 18), 18);
+    this.playerRig.root.rotation.y = this.playerYaw;
+  }
+
+  public setCustomizeOpen(open: boolean) {
+    this.customizeOpen = open;
+    if (open && this.pointerLocked) {
+      document.exitPointerLock();
+    }
+    this.emitHud('');
+  }
+
+  public toggleCustomizeOpen() {
+    this.setCustomizeOpen(!this.customizeOpen);
+  }
+
+  public setPlayerAppearance(next: PlayerAppearance) {
+    this.playerAppearance = {
+      ...next,
+      name: next.name.trim() ? next.name.slice(0, 20) : DEFAULT_PLAYER_APPEARANCE.name,
+    };
+    try {
+      localStorage.setItem(APPEARANCE_STORAGE_KEY, JSON.stringify(this.playerAppearance));
+    } catch {
+      // Ignore storage quota errors
+    }
+    this.syncProfileFromAppearance();
+    if (!this.playerRig || !this.textures) {
+      this.emitHud('');
+      return;
+    }
+
+    const wasRagdoll = !!this.playerRagdoll;
+    if (wasRagdoll && this.playerRagdoll) {
+      this.playerRagdoll.restore();
+      this.playerRagdoll = null;
+      this.playerBody.setEnabled(true);
+    }
+
+    const prevPos = this.playerRig.root.position.clone();
+    const prevRot = this.playerRig.root.rotation.clone();
+    const prevVis = this.playerRig.root.visible;
+    this.scene.remove(this.playerRig.root);
+
+    this.playerRig = buildHumanoidRig(
+      PLAYER_PROFILE,
+      this.textures.contactShadow,
+      -1,
+      true,
+      this.playerAppearance,
+    );
+    this.playerRig.root.position.copy(prevPos);
+    this.playerRig.root.rotation.copy(prevRot);
+    this.playerRig.root.visible = prevVis;
+    this.playerRig.revolver.visible = this.activeWeapon === 'revolver';
+    this.playerRig.shotgun.visible = this.activeWeapon === 'shotgun';
+    this.playerRig.repeater.visible = this.activeWeapon === 'repeater';
+    this.scene.add(this.playerRig.root);
+
+    this.emitHud('');
+  }
+
+  private spawnSedanVehicle(x: number, z: number, yaw: number) {
+    const baseY = groundHeightAt(x, z);
+    const halfW = 0.96;
+    const halfH = 0.42;
+    const halfL = 2.15;
+    const wheelRadius = 0.38;
+    const suspRest = 0.42;
+    const spawnY = baseY + 0.92;
+
+    const rig = buildSedanRig(0, 0, 0, 0);
+    const root = rig.root;
+    root.position.set(x, spawnY, z);
+    root.rotation.y = yaw;
+    this.scene.add(root);
+
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+    const body = this.rapierWorld.createRigidBody(
+      RAPIER.RigidBodyDesc.dynamic()
+        .setTranslation(x, spawnY, z)
+        .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w })
+        .setLinearDamping(0.12)
+        .setAngularDamping(0.85)
+        .setCanSleep(true),
+    );
+    // Raise chassis collider slightly above tire bottoms so Rapier's raycast suspension carries the car
+    const col = RAPIER.ColliderDesc.cuboid(halfW, halfH, halfL)
+      .setTranslation(0, 0.16, 0)
+      .setFriction(0.35)
+      .setRestitution(0.12)
+      .setMass(1350);
+    const chassisCollider = this.rapierWorld.createCollider(col, body);
+
+    const controller = this.rapierWorld.createVehicleController(body);
+    controller.indexUpAxis = 1;
+    controller.setIndexForwardAxis = 2;
+
+    const wheelConn = [
+      { x: -0.96, y: -0.05, z: 1.32 },
+      { x: 0.96, y: -0.05, z: 1.32 },
+      { x: -0.96, y: -0.05, z: -1.32 },
+      { x: 0.96, y: -0.05, z: -1.32 },
+    ];
+    for (let i = 0; i < 4; i++) {
+      controller.addWheel(
+        wheelConn[i],
+        { x: 0, y: -1, z: 0 },
+        { x: -1, y: 0, z: 0 },
+        suspRest,
+        wheelRadius,
+      );
+      controller.setWheelSuspensionStiffness(i, 38);
+      controller.setWheelSuspensionCompression(i, 4.4);
+      controller.setWheelSuspensionRelaxation(i, 5.4);
+      controller.setWheelMaxSuspensionTravel(i, 0.35);
+      controller.setWheelMaxSuspensionForce(i, 45000);
+      controller.setWheelFrictionSlip(i, 3.2);
+      controller.setWheelSideFrictionStiffness(i, 1.65);
+      rig.wheels[i].rotation.order = 'YXZ';
+    }
+
+    const labels = ['Sedan', 'Coupe', 'Cruiser', 'Hatch', 'GT'];
+    const veh: PhysicsVehicle = {
+      id: this.vehicles.length,
+      kind: 'sedan',
+      label: labels[this.vehicles.length % labels.length],
+      root,
+      body,
+      chassisCollider,
+      controller,
+      wheelConn,
+      wheelRadius,
+      suspRest,
+      steerAngle: 0,
+      mass: 1350,
+      halfW,
+      halfH: 0.68,
+      halfL,
+      maxSpeed: 30,
+      boostSpeed: 40,
+      engineForce: 4200,
+      maxBrake: 85,
+      wheels: rig.wheels,
+      sedanRig: rig,
+      damage: 0,
+      smokeTimer: 0,
+      crashCooldown: 0,
+      prevVel: new THREE.Vector3(),
+      hasPrevVel: false,
+      homePos: new THREE.Vector3(x, spawnY, z),
+      homeYaw: yaw,
+      speed: 0,
+      whistleTarget: false,
+    };
+
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.userData.vehicleRef = veh;
+        this.hitMeshes.push(obj);
+      }
+    });
+    this.vehicles.push(veh);
   }
 
   private spawnHorse() {
     this.horseRig = buildHorseRig(this.textures.contactShadow);
-    this.horsePos.set(-4.2, groundHeightAt(-4.2, 12.5), 12.5);
-    this.horseRig.root.position.copy(this.horsePos);
-    this.horseRig.root.rotation.y = this.horseYaw;
-    this.scene.add(this.horseRig.root);
+    const x = -4.2;
+    const z = 12.5;
+    const baseY = groundHeightAt(x, z);
+    const halfW = 0.62;
+    const halfH = 0.30;
+    const halfL = 1.05;
+    const wheelRadius = 0.38;
+    const suspRest = 0.34;
+    const spawnY = baseY + 0.78;
+
+    const vehRoot = new THREE.Group();
+    // Offset horseRig so body (at local y=0.66) sits cleanly at vehRoot origin y=0
+    this.horseRig.root.position.set(0, -0.66, 0);
+    vehRoot.add(this.horseRig.root);
+    vehRoot.position.set(x, spawnY, z);
+    vehRoot.rotation.y = this.horseYaw;
+    this.scene.add(vehRoot);
+
+    this.horsePos.set(x, spawnY, z);
+
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.horseYaw);
+    const body = this.rapierWorld.createRigidBody(
+      RAPIER.RigidBodyDesc.dynamic()
+        .setTranslation(x, spawnY, z)
+        .setRotation({ x: q.x, y: q.y, z: q.z, w: q.w })
+        .setLinearDamping(0.14)
+        .setAngularDamping(1.0),
+    );
+    const col = RAPIER.ColliderDesc.cuboid(halfW, halfH, halfL)
+      .setTranslation(0, 0.16, 0)
+      .setFriction(0.35)
+      .setRestitution(0.15)
+      .setMass(360);
+    const chassisCollider = this.rapierWorld.createCollider(col, body);
+
+    const controller = this.rapierWorld.createVehicleController(body);
+    controller.indexUpAxis = 1;
+    controller.setIndexForwardAxis = 2;
+
+    const wheelConn = [
+      { x: -0.58, y: 0.02, z: 0.64 },
+      { x: 0.58, y: 0.02, z: 0.64 },
+      { x: -0.58, y: 0.02, z: -0.64 },
+      { x: 0.58, y: 0.02, z: -0.64 },
+    ];
+    for (let i = 0; i < 4; i++) {
+      controller.addWheel(
+        wheelConn[i],
+        { x: 0, y: -1, z: 0 },
+        { x: -1, y: 0, z: 0 },
+        suspRest,
+        wheelRadius,
+      );
+      controller.setWheelSuspensionStiffness(i, 32);
+      controller.setWheelSuspensionCompression(i, 3.8);
+      controller.setWheelSuspensionRelaxation(i, 4.8);
+      controller.setWheelMaxSuspensionTravel(i, 0.30);
+      controller.setWheelMaxSuspensionForce(i, 16000);
+      controller.setWheelFrictionSlip(i, 3.0);
+      controller.setWheelSideFrictionStiffness(i, 1.5);
+      this.horseRig.legs[i].rotation.order = 'YXZ';
+    }
+
+    const veh: PhysicsVehicle = {
+      id: this.vehicles.length,
+      kind: 'atv',
+      label: 'Tactical ATV',
+      root: vehRoot,
+      body,
+      chassisCollider,
+      controller,
+      wheelConn,
+      wheelRadius,
+      suspRest,
+      steerAngle: 0,
+      mass: 360,
+      halfW,
+      halfH: 0.56,
+      halfL,
+      maxSpeed: 26,
+      boostSpeed: 36,
+      engineForce: 1550,
+      maxBrake: 32,
+      wheels: this.horseRig.legs,
+      atvRig: this.horseRig,
+      damage: 0,
+      smokeTimer: 0,
+      crashCooldown: 0,
+      prevVel: new THREE.Vector3(),
+      hasPrevVel: false,
+      homePos: new THREE.Vector3(x, spawnY, z),
+      homeYaw: this.horseYaw,
+      speed: 0,
+      whistleTarget: false,
+    };
+
+    vehRoot.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj !== this.horseRig.contactShadow) {
+        obj.userData.vehicleRef = veh;
+        this.hitMeshes.push(obj);
+      }
+    });
+    this.atvVehicle = veh;
+    this.vehicles.push(veh);
+  }
+
+  private findNearestVehicle(x: number, z: number, maxDist: number): PhysicsVehicle | null {
+    let best: PhysicsVehicle | null = null;
+    let bestDist = maxDist;
+    for (const v of this.vehicles) {
+      const vt = v.body.translation();
+      const d = Math.hypot(vt.x - x, vt.z - z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = v;
+      }
+    }
+    return best;
   }
 
   private spawnWorldProps() {
-    const propPlacements: { x: number; z: number; kind: DynamicProp['kind']; stacked?: number }[] = [
-      // Saloon porch & street clutter
-      { x: -7.5, z: -12, kind: 'barrel' },
-      { x: -6.8, z: -11.1, kind: 'barrel' },
-      { x: -7.2, z: -9.8, kind: 'crate', stacked: 2 },
-      { x: -6.6, z: -13.4, kind: 'tnt' },
-      // Bank & General store
-      { x: 7.4, z: -11.8, kind: 'crate', stacked: 2 },
-      { x: 6.7, z: -9.2, kind: 'barrel' },
-      { x: 7.2, z: -7.8, kind: 'tnt' },
-      { x: 7.5, z: 4.5, kind: 'hay', stacked: 2 },
-      { x: -7.5, z: 3.0, kind: 'hay' },
-      { x: -7.1, z: 12.2, kind: 'crate', stacked: 2 },
-      { x: 6.9, z: 13.5, kind: 'barrel' },
-      { x: 5.5, z: 14.2, kind: 'tnt' },
-      // Explosive pyramid in street side for sandbox fun
-      { x: 4.5, z: -18, kind: 'tnt' },
-      { x: 5.6, z: -18, kind: 'barrel' },
-      { x: 5.0, z: -17.1, kind: 'crate' },
-      // Outlaw camp east
-      { x: 82.5, z: -24, kind: 'tnt' },
-      { x: 89.2, z: -27, kind: 'barrel' },
-      { x: 87.5, z: -23.5, kind: 'crate', stacked: 2 },
-      { x: 83.2, z: -29.2, kind: 'hay' },
-      // Oasis camp
-      { x: -75.5, z: 54, kind: 'crate' },
-      { x: -76.8, z: 52.2, kind: 'barrel' },
-      { x: -80.2, z: 51.5, kind: 'tnt' },
-    ];
-
-    for (const p of propPlacements) {
-      const layers = p.stacked ?? 1;
-      for (let s = 0; s < layers; s++) {
-        this.spawnSingleProp(p.x + s * 0.08, p.z, p.kind, s);
-      }
-    }
-  }
-
-  private spawnSingleProp(x: number, z: number, kind: DynamicProp['kind'], stackIdx = 0) {
-    const baseY = groundHeightAt(x, z);
-    let mesh: THREE.Mesh;
-    let colDesc: RAPIER.ColliderDesc;
-    let yOff = 0.5;
-    let mass = 16;
-
-    if (kind === 'crate') {
-      mesh = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.95, 0.95), new THREE.MeshStandardMaterial({ map: this.textures.crateAlbedo, roughness: 0.84 }));
-      colDesc = RAPIER.ColliderDesc.cuboid(0.475, 0.475, 0.475);
-      yOff = 0.48;
-      mass = 18;
-    } else if (kind === 'barrel' || kind === 'tnt') {
-      const mat = new THREE.MeshStandardMaterial({
-        map: kind === 'tnt' ? this.textures.dynamiteAlbedo : this.textures.barrelAlbedo,
-        roughness: kind === 'tnt' ? 0.62 : 0.78,
-      });
-      mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.43, 1.05, 12), mat);
-      colDesc = RAPIER.ColliderDesc.cylinder(0.525, 0.41);
-      yOff = 0.53;
-      mass = kind === 'tnt' ? 14 : 22;
-    } else {
-      mesh = new THREE.Mesh(new THREE.BoxGeometry(1.3, 0.7, 0.82), new THREE.MeshStandardMaterial({ color: 0x6b7068, roughness: 0.88, metalness: 0.1 }));
-      colDesc = RAPIER.ColliderDesc.cuboid(0.65, 0.35, 0.41);
-      yOff = 0.35;
-      mass = 12;
-    }
-
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    mesh.userData = { propIndex: this.props.length };
-    this.scene.add(mesh);
-
-    const body = this.rapierWorld.createRigidBody(
-      RAPIER.RigidBodyDesc.dynamic()
-        .setTranslation(x, baseY + yOff + stackIdx * 0.98, z)
-        .setLinearDamping(0.3)
-        .setAngularDamping(0.45),
-    );
-    colDesc.setFriction(0.7).setRestitution(0.22).setMass(mass);
-    this.rapierWorld.createCollider(colDesc, body);
-
-    const prop: DynamicProp = { mesh, body, kind };
-    mesh.userData.propRef = prop;
-    this.props.push(prop);
-    this.hitMeshes.push(mesh);
+    // Crates, wooden barrels, hay bales, and TNT bombs intentionally removed.
   }
 
   private spawnNpcs() {
@@ -1098,6 +1372,7 @@ export class FrontierEngine {
         hasPrevVel: false,
         impactAccum: 0,
         impactCooldown: 0,
+        swearCooldown: 4 + Math.random() * 14,
       };
 
       this.npcs.push(npc);
@@ -1202,27 +1477,43 @@ export class FrontierEngine {
   public whistleHorse() {
     this.audio.unlock();
     this.audio.playWhistle();
-    if (!this.ridingHorse) {
-      this.horseWhistleTarget = true;
+    if (!this.activeVehicle && this.atvVehicle) {
+      this.atvVehicle.whistleTarget = true;
+      this.atvVehicle.body.wakeUp();
       this.pushNotif('Called your ATV', 'info');
     }
   }
 
   public toggleMountHorse() {
-    if (this.ridingHorse) {
+    if (this.activeVehicle) {
+      const v = this.activeVehicle;
+      const vt = v.body.translation();
+      const vr = v.body.rotation();
+      const side = _v1.set(1, 0, 0).applyQuaternion(_quat.set(vr.x, vr.y, vr.z, vr.w)).normalize();
+      const exitX = vt.x + side.x * (v.halfW + 1.15);
+      const exitZ = vt.z + side.z * (v.halfW + 1.15);
+      this.activeVehicle = null;
       this.ridingHorse = false;
-      const sideX = this.horsePos.x + Math.cos(this.horseYaw) * 1.4;
-      const sideZ = this.horsePos.z - Math.sin(this.horseYaw) * 1.4;
-      this.playerBody.setTranslation({ x: sideX, y: groundHeightAt(sideX, sideZ) + 1.0, z: sideZ }, true);
+      this.playerCollider.setEnabled(true);
+      this.playerBody.setTranslation({ x: exitX, y: groundHeightAt(exitX, exitZ) + 1.05, z: exitZ }, true);
+      this.playerBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
       this.playerRig.root.visible = true;
-      this.pushNotif('Exited ATV', 'info');
+      this.resetPlayerRigPose();
+      this.pushNotif(`Exited ${v.label}`, 'info');
     } else {
       const p = this.getPlayerPos();
-      if (Math.hypot(this.horsePos.x - p.x, this.horsePos.z - p.z) < 4.8) {
+      const veh = this.findNearestVehicle(p.x, p.z, 5.2);
+      if (veh) {
+        this.activeVehicle = veh;
         this.ridingHorse = true;
-        this.horseWhistleTarget = false;
-        this.playerYaw = this.horseYaw;
-        this.pushNotif('Riding ATV · Hold Shift to boost', 'info');
+        veh.whistleTarget = false;
+        veh.body.wakeUp();
+        const vr = veh.body.rotation();
+        const fwd = _v1.set(0, 0, 1).applyQuaternion(_quat.set(vr.x, vr.y, vr.z, vr.w));
+        this.cameraYaw = Math.atan2(fwd.x, fwd.z) + Math.PI;
+        this.playerCollider.setEnabled(false);
+        this.playerRig.root.visible = veh.kind === 'atv';
+        this.pushNotif(`Driving ${veh.label} · Shift Boost · Space Drift`, 'info');
       }
     }
     this.emitHud('');
@@ -1242,7 +1533,6 @@ export class FrontierEngine {
       this.maxAmmo = this.weaponMaxAmmo[this.activeWeapon];
     }
     this.reloading = false;
-    this.dynamiteCount = 8;
     for (const v of this.voxelPool) {
       v.active = false;
       v.mesh.visible = false;
@@ -1255,7 +1545,12 @@ export class FrontierEngine {
     this.bounty = 0;
     this.honor = 15;
     this.playerDead = false;
+    this.deathFade = 0;
+    this.activeVehicle = null;
     this.ridingHorse = false;
+    this.playerCollider.setEnabled(true);
+    this.playerRig.root.visible = true;
+    this.resetPlayerRigPose();
     if (this.playerRagdoll) {
       this.playerRagdoll.restore();
       this.playerRagdoll = null;
@@ -1274,8 +1569,33 @@ export class FrontierEngine {
     this.playerImpactCooldown = 0;
     this.cameraYaw = Math.PI;
     this.playerYaw = Math.PI;
-    this.horsePos.set(-4.2, groundHeightAt(-4.2, 12.5), 12.5);
-    this.horseSpeed = 0;
+
+    // Reset all physics cars & ATV cleanly (fix crashes, paint, dents)
+    for (const v of this.vehicles) {
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), v.homeYaw);
+      v.body.setTranslation({ x: v.homePos.x, y: v.homePos.y, z: v.homePos.z }, true);
+      v.body.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
+      v.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      v.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
+      v.damage = 0;
+      v.speed = 0;
+      v.hasPrevVel = false;
+      v.crashCooldown = 0;
+      v.whistleTarget = false;
+      v.steerAngle = 0;
+      for (let i = 0; i < 4; i++) {
+        v.controller.setWheelEngineForce(i, 0);
+        v.controller.setWheelBrake(i, v.maxBrake * 0.25);
+        v.controller.setWheelSteering(i, 0);
+      }
+      if (v.sedanRig) {
+        v.sedanRig.paintMat.color.setHex(v.sedanRig.baseColorHex);
+        v.sedanRig.lowerMesh.scale.set(1, 1, 1);
+        v.sedanRig.cabinMesh.scale.set(1, 1, 1);
+        v.sedanRig.windowsMesh.scale.set(1, 1, 1);
+        v.sedanRig.bodyGroup.rotation.set(0, 0, 0);
+      }
+    }
 
     // Reset NPCs
     for (const npc of this.npcs) {
@@ -1309,16 +1629,12 @@ export class FrontierEngine {
       npc.body.setRotation({ x: 0, y: 0, z: 0, w: 1 }, true);
     }
 
-    // Clear temporary hats/guns and reset TNT
+    // Clear temporary hats/guns
     this.props = this.props.filter((p) => {
       if (p.kind === 'hat' || p.kind === 'gun' || p.kind === 'debris') {
         this.scene.remove(p.mesh);
         this.rapierWorld.removeRigidBody(p.body);
         return false;
-      }
-      if (p.kind === 'tnt') {
-        p.exploded = false;
-        p.mesh.visible = true;
       }
       return true;
     });
@@ -1330,10 +1646,6 @@ export class FrontierEngine {
   public triggerAction(action: InteractionAction) {
     this.audio.unlock();
     if (!this.started || this.playerDead) return;
-    if (action === 'dynamite') {
-      this.throwDynamite();
-      return;
-    }
     if (action === 'lasso') {
       if (this.lassoTarget) {
         this.releaseLasso();
@@ -1524,14 +1836,16 @@ export class FrontierEngine {
       this.hasPlayerPrevVel = false;
       this.playerImpactAccum = 0;
       this.playerImpactCooldown = 0;
-      this.playerRig.contactShadow.visible = true;
+      this.resetPlayerRigPose();
       this.pushNotif('Back on your feet', 'info');
     } else {
       const fwdX = -Math.sin(this.cameraYaw);
       const fwdZ = -Math.cos(this.cameraYaw);
-      const launchSpeed = this.ridingHorse ? Math.max(8, Math.abs(this.horseSpeed)) : 6.5;
-      if (this.ridingHorse) {
+      const launchSpeed = this.activeVehicle ? Math.max(8, Math.abs(this.activeVehicle.speed)) : 6.5;
+      if (this.activeVehicle) {
+        this.activeVehicle = null;
         this.ridingHorse = false;
+        this.playerCollider.setEnabled(true);
         this.playerRig.root.visible = true;
       }
       const curVel = this.playerBody.linvel();
@@ -1793,26 +2107,27 @@ export class FrontierEngine {
         endPoint.copy(hit.point);
         const obj = hit.object;
 
+        const vehRef = obj.userData?.vehicleRef as PhysicsVehicle | undefined;
+        if (vehRef) {
+          vehRef.body.wakeUp();
+          vehRef.body.applyImpulseAtPoint(
+            { x: dir.x * propForce * 1.4, y: dir.y * propForce + 40, z: dir.z * propForce * 1.4 },
+            { x: hit.point.x, y: hit.point.y, z: hit.point.z },
+            true,
+          );
+          this.applyVehicleDamage(vehRef, kind === 'shotgun' ? 9 : kind === 'repeater' ? 5 : 4, hit.point.x, hit.point.y, hit.point.z, 0.35);
+          this.hitMarker = 1.0;
+        }
+
         const propRef = obj.userData?.propRef as DynamicProp | undefined;
         if (propRef) {
-          if (propRef.kind === 'tnt' && !propRef.exploded) {
-            this.triggerExplosion(
-              propRef.body.translation().x,
-              propRef.body.translation().y,
-              propRef.body.translation().z,
-            );
-            propRef.exploded = true;
-            propRef.mesh.visible = false;
-          } else {
-            propRef.body.wakeUp();
-            propRef.body.applyImpulseAtPoint(
-              { x: dir.x * propForce, y: dir.y * propForce + 55, z: dir.z * propForce },
-              { x: hit.point.x, y: hit.point.y, z: hit.point.z },
-              true,
-            );
-            this.spawnDustBurst(hit.point.x, hit.point.y, hit.point.z, kind === 'shotgun' ? 3 : 5);
-            this.spawnVoxelBurst(hit.point.x, hit.point.y, hit.point.z, dir, kind === 'shotgun' ? 2 : 5, 'wood');
-          }
+          propRef.body.wakeUp();
+          propRef.body.applyImpulseAtPoint(
+            { x: dir.x * propForce, y: dir.y * propForce + 55, z: dir.z * propForce },
+            { x: hit.point.x, y: hit.point.y, z: hit.point.z },
+            true,
+          );
+          this.spawnDustBurst(hit.point.x, hit.point.y, hit.point.z, kind === 'shotgun' ? 3 : 5);
           this.hitMarker = 1.0;
         }
 
@@ -2081,43 +2396,46 @@ export class FrontierEngine {
     this.audio.playReload();
   }
 
-  private throwDynamite() {
-    if (this.dynamiteCount <= 0 || this.playerDead) return;
-    this.dynamiteCount--;
-    this.swingPlayerArm(true);
+  private applyVehicleDamage(
+    veh: PhysicsVehicle,
+    amount: number,
+    hx: number,
+    hy: number,
+    hz: number,
+    sparkScale = 1,
+  ) {
+    veh.damage = Math.min(100, veh.damage + amount);
+    // Orange/yellow metal sparks bursting off crash point
+    const count = Math.min(12, Math.max(3, Math.round(6 * sparkScale)));
+    for (let i = 0; i < count; i++) {
+      this.spawnPooledParticle(
+        hx,
+        hy,
+        hz,
+        (Math.random() - 0.5) * 10 * sparkScale,
+        2 + Math.random() * 6 * sparkScale,
+        (Math.random() - 0.5) * 10 * sparkScale,
+        0.09 + Math.random() * 0.08,
+        Math.random() < 0.5 ? 0xffaa22 : 0xfff0aa,
+        0.95,
+        0.22 + Math.random() * 0.2,
+        14,
+        -0.4,
+      );
+    }
 
-    const g = new THREE.Group();
-    const bodyMesh = new THREE.Mesh(this.dynamiteStickGeo, this.dynamiteStickMat);
-    g.add(bodyMesh);
-
-    // Compact dark metallic spoon/collar on top of M67 frag grenade
-    const cap = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.055, 0.065, 0.09, 8),
-      new THREE.MeshStandardMaterial({ color: 0x25282c, metalness: 0.78, roughness: 0.35 }),
-    );
-    cap.position.y = 0.14;
-    g.add(cap);
-
-    const led = new THREE.Mesh(this.dynamiteSparkGeo, this.dynamiteSparkMat);
-    led.position.set(0, 0.2, 0);
-    g.add(led);
-    this.scene.add(g);
-
-    const aimDir = _v1.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
-    const p = this.getPlayerPos();
-    const body = this.rapierWorld.createRigidBody(
-      RAPIER.RigidBodyDesc.dynamic()
-        .setTranslation(p.x + aimDir.x * 1.1, p.y + 1.1, p.z + aimDir.z * 1.1)
-        .setLinvel(aimDir.x * 18, aimDir.y * 14 + 6.5, aimDir.z * 18)
-        .setAngvel({ x: 8, y: 4, z: 10 }),
-    );
-    this.rapierWorld.createCollider(
-      RAPIER.ColliderDesc.ball(0.18).setRestitution(0.32).setFriction(0.6).setMass(1.5),
-      body,
-    );
-
-    this.activeDynamites.push({ mesh: g, body, fuse: 2.2 });
-    this.pushNotif('Frag grenade out!', 'info');
+    if (veh.sedanRig) {
+      const dmgNorm = veh.damage / 100;
+      const base = new THREE.Color(veh.sedanRig.baseColorHex);
+      const scorched = new THREE.Color(0x1f1e1d);
+      base.lerp(scorched, dmgNorm * 0.72);
+      veh.sedanRig.paintMat.color.copy(base);
+      // Subtle visual crumple on hood/chassis & cabin tilt
+      veh.sedanRig.lowerMesh.scale.set(1 + dmgNorm * 0.04, 1 - dmgNorm * 0.08, 1 - dmgNorm * 0.14);
+      veh.sedanRig.cabinMesh.scale.set(1, 1 - dmgNorm * 0.16, 1 - dmgNorm * 0.09);
+      veh.sedanRig.windowsMesh.scale.set(1, 1 - dmgNorm * 0.18, 1 - dmgNorm * 0.1);
+      veh.sedanRig.bodyGroup.rotation.z = (Math.sin(veh.id * 4.3) * 0.11) * dmgNorm;
+    }
   }
 
   private triggerExplosion(x: number, y: number, z: number) {
@@ -2153,21 +2471,12 @@ export class FrontierEngine {
 
     // Launch all dynamic props with Rapier3D shockwave!
     for (const prop of this.props) {
-      if (prop.exploded) continue;
       const t = prop.body.translation();
       const dx = t.x - x;
       const dy = t.y - y;
       const dz = t.z - z;
       const dist = Math.hypot(dx, dy, dz);
       if (dist < blastRadius && dist > 0.01) {
-        if (prop.kind === 'tnt' && dist < 8.5) {
-          prop.exploded = true;
-          prop.mesh.visible = false;
-          setTimeout(() => {
-            if (!this.disposed) this.triggerExplosion(t.x, t.y, t.z);
-          }, 180);
-          continue;
-        }
         const power = (1 - dist / blastRadius) * 650;
         prop.body.wakeUp();
         prop.body.applyImpulse(
@@ -2218,6 +2527,57 @@ export class FrontierEngine {
     this.alertNearbyNpcs(x, z, 'explosion');
   }
 
+  private resetPlayerRigPose() {
+    this.playerRig.root.quaternion.identity();
+    this.playerRig.root.rotation.set(0, this.playerYaw, 0);
+    this.playerRig.bodyPivot.position.set(0, 0.92, 0);
+    this.playerRig.bodyPivot.rotation.set(0, 0, 0);
+    this.playerRig.headPivot.rotation.set(0, 0, 0);
+    this.playerRig.leftArmPivot.rotation.set(0, 0, 0);
+    this.playerRig.rightArmPivot.rotation.set(0, 0, 0);
+    this.playerRig.leftElbowPivot.rotation.set(0, 0, 0);
+    this.playerRig.rightElbowPivot.rotation.set(0, 0, 0);
+    this.playerRig.leftLegPivot.rotation.set(0, 0, 0);
+    this.playerRig.rightLegPivot.rotation.set(0, 0, 0);
+    this.playerRig.leftKneePivot.rotation.set(0, 0, 0);
+    this.playerRig.rightKneePivot.rotation.set(0, 0, 0);
+    this.playerRig.contactShadow.visible = true;
+  }
+
+  public respawnNow() {
+    if (!this.playerDead) return;
+    this.playerDead = false;
+    this.deathFade = 0;
+    this.health = this.maxHealth;
+    this.stamina = 100;
+    this.deadEye = 100;
+    this.wantedLevel = Math.max(0, this.wantedLevel - 1);
+    if (this.playerRagdoll) {
+      this.playerRagdoll.restore();
+      this.playerRagdoll = null;
+    }
+    this.activeVehicle = null;
+    this.ridingHorse = false;
+    this.playerBody.setEnabled(true);
+    this.playerCollider.setEnabled(true);
+    this.playerRig.root.visible = true;
+    this.playerYaw = Math.PI;
+    this.cameraYaw = Math.PI;
+    this.cameraPitch = 0.24;
+    this.resetPlayerRigPose();
+    const spawnY = groundHeightAt(0, 18);
+    this.playerBody.setTranslation({ x: 0, y: spawnY + 1.1, z: 18 }, true);
+    this.playerBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
+    this.playerRig.root.position.set(0, spawnY, 18);
+    this.prevPlayerVy = 0;
+    this.playerWasGrounded = true;
+    this.hasPlayerPrevVel = false;
+    this.playerImpactAccum = 0;
+    this.playerImpactCooldown = 0;
+    this.pushNotif('Recovered at Red Mesa', 'info');
+    this.emitHud('');
+  }
+
   private damagePlayer(amount: number) {
     if (this.playerDead || amount <= 0) return;
     this.health = Math.max(0, this.health - amount);
@@ -2225,9 +2585,55 @@ export class FrontierEngine {
     this.shakeIntensity = Math.max(this.shakeIntensity, 0.35);
     if (this.health <= 0) {
       this.playerDead = true;
-      this.playerRespawnTimer = 4.0;
+      this.playerRespawnTimer = 5.2;
+      this.deathFade = 0;
+      this.deathOrbitAngle = this.cameraYaw;
       this.deadEyeActive = false;
-      this.pushNotif('You went down · Respawning in Downtown', 'bounty');
+      this.releaseLasso();
+      this.audio.playImpact(1.4);
+      this.audio.playScream('horror', 0.85);
+
+      // Eject out of any vehicle straight into limp GTA 4 ragdoll!
+      let initVx = 0;
+      let initVy = 2.6;
+      let initVz = 0;
+      if (this.activeVehicle) {
+        const v = this.activeVehicle;
+        const vt = v.body.translation();
+        const lv = v.body.linvel();
+        const vr = v.body.rotation();
+        const side = _v1.set(1, 0, 0).applyQuaternion(_quat.set(vr.x, vr.y, vr.z, vr.w)).normalize();
+        const ex = vt.x + side.x * (v.halfW + 0.9);
+        const ez = vt.z + side.z * (v.halfW + 0.9);
+        initVx = lv.x * 0.85 + side.x * 4;
+        initVy = Math.max(3.2, lv.y + 3.2);
+        initVz = lv.z * 0.85 + side.z * 4;
+        this.activeVehicle = null;
+        this.ridingHorse = false;
+        this.playerCollider.setEnabled(true);
+        this.playerRig.root.visible = true;
+        this.playerBody.setTranslation({ x: ex, y: Math.max(groundHeightAt(ex, ez) + 1.05, vt.y + 0.5), z: ez }, true);
+      } else {
+        const cv = this.playerBody.linvel();
+        const backX = Math.sin(this.cameraYaw);
+        const backZ = Math.cos(this.cameraYaw);
+        initVx = cv.x * 0.65 + backX * 2.8;
+        initVy = Math.max(2.2, cv.y + 1.8);
+        initVz = cv.z * 0.65 + backZ * 2.8;
+      }
+
+      if (!this.playerRagdoll) {
+        this.playerBody.setEnabled(false);
+        this.hasPlayerPrevVel = false;
+        this.playerImpactAccum = 0;
+        this.playerRagdoll = new ArticulatedRagdoll(this.rapierWorld, this.scene, this.playerRig, {
+          x: initVx,
+          y: initVy,
+          z: initVz,
+        });
+        this.playerRagdoll.applyImpulseToZone('torso', initVx * 18, 95, initVz * 18);
+      }
+      this.emitHud('');
     }
   }
 
@@ -2296,7 +2702,10 @@ export class FrontierEngine {
 
   private getPlayerPos(): THREE.Vector3 {
     if (this.playerRagdoll) return this.playerRagdoll.getTorsoPosition(_playerPos);
-    if (this.ridingHorse) return this.horsePos;
+    if (this.activeVehicle) {
+      const vt = this.activeVehicle.body.translation();
+      return _playerPos.set(vt.x, vt.y, vt.z);
+    }
     if (!this.playerBody) return _playerPos.set(0, 1, 18);
     const t = this.playerBody.translation();
     return _playerPos.set(t.x, t.y, t.z);
@@ -2344,11 +2753,12 @@ export class FrontierEngine {
       if (e.code === 'KeyG') this.triggerAction('greet');
       else if (e.code === 'KeyT') this.triggerAction('antagonize');
       else if (e.code === 'KeyF') this.triggerAction('shove');
+      else if (e.code === 'KeyC') this.toggleCustomizeOpen();
       else if (e.code === 'KeyR') {
-        if (this.currentTarget) this.triggerAction('rob');
+        if (this.playerDead) this.respawnNow();
+        else if (this.currentTarget) this.triggerAction('rob');
         else this.startReload();
       } else if (e.code === 'KeyQ') this.triggerAction('lasso');
-      else if (e.code === 'KeyV') this.triggerAction('dynamite');
       else if (e.code === 'KeyB') this.togglePlayerRagdoll();
       else if (e.code === 'KeyE') this.toggleMountHorse();
       else if (e.code === 'KeyH') this.whistleHorse();
@@ -2359,8 +2769,7 @@ export class FrontierEngine {
       else if (e.code === 'Digit2') this.setWeapon('shotgun');
       else if (e.code === 'Digit3') this.setWeapon('repeater');
       else if (e.code === 'Digit4') this.setWeapon('lasso');
-      else if (e.code === 'Digit5') this.setWeapon('dynamite');
-      else if (e.code === 'Digit6') this.setWeapon('fists');
+      else if (e.code === 'Digit5') this.setWeapon('fists');
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -2468,8 +2877,6 @@ export class FrontierEngine {
       this.fireGun(this.activeWeapon);
     } else if (this.activeWeapon === 'lasso') {
       this.triggerAction('lasso');
-    } else if (this.activeWeapon === 'dynamite') {
-      this.throwDynamite();
     } else {
       this.triggerAction('shove');
     }
@@ -2500,10 +2907,10 @@ export class FrontierEngine {
     this.lastTime = now;
 
     // Slow-Mo slows world simulation & audio pitch while letting player aim smoothly!
-    const worldScale = this.deadEyeActive ? 0.28 : 1.0;
+    const worldScale = this.playerDead ? 0.28 : this.deadEyeActive ? 0.28 : 1.0;
     const dt = rawDt * worldScale;
     this.elapsed += rawDt;
-    this.audio.setTimeScale(this.deadEyeActive ? 0.45 : 1.0);
+    this.audio.setTimeScale(this.playerDead ? 0.35 : this.deadEyeActive ? 0.45 : 1.0);
 
     if (this.deadEyeActive) {
       this.deadEye = Math.max(0, this.deadEye - rawDt * 18);
@@ -2516,14 +2923,18 @@ export class FrontierEngine {
     }
 
     if (this.playerDead) {
+      this.deathFade = Math.min(1, this.deathFade + rawDt * 0.85);
+      this.deathOrbitAngle += rawDt * 0.34;
+      if (this.playerRagdoll) {
+        this.playerRagdoll.update(dt, true, this.elapsed);
+        this.playerRagdoll.sync();
+      }
       this.playerRespawnTimer -= rawDt;
       if (this.playerRespawnTimer <= 0) {
-        this.playerDead = false;
-        this.health = this.maxHealth;
-        this.wantedLevel = Math.max(0, this.wantedLevel - 1);
-        this.playerBody.setTranslation({ x: 0, y: groundHeightAt(0, 18) + 1.1, z: 18 }, true);
-        this.pushNotif('Recovered at Red Mesa', 'info');
+        this.respawnNow();
       }
+    } else {
+      this.deathFade = Math.max(0, this.deathFade - rawDt * 2.5);
     }
 
     this.updateTimers(rawDt);
@@ -2531,7 +2942,6 @@ export class FrontierEngine {
     this.updateHorse(dt);
     this.updateNpcs(dt);
     this.updateLasso(dt);
-    this.updateDynamite(dt);
 
     // Step real Rapier3D physics world!
     this.rapierWorld.timestep = dt;
@@ -2625,7 +3035,7 @@ export class FrontierEngine {
       // True 3D vector deceleration impact detection (torso + head, handles bounces & multi-frame slope slams!)
       const curTorsoV = this.playerRagdoll.getTorsoVelocity(_v2);
       const curHeadV = this.playerRagdoll.getHeadVelocity(_v3);
-      if (this.hasPlayerPrevVel && this.playerRagdoll.getAge() > 0.08) {
+      if (this.hasPlayerPrevVel && this.playerRagdoll.getAge() > 0.22) {
         const dtTorsoX = curTorsoV.x - this.prevPlayerTorsoVel.x;
         const dtTorsoY = curTorsoV.y - this.prevPlayerTorsoVel.y;
         const dtTorsoZ = curTorsoV.z - this.prevPlayerTorsoVel.z;
@@ -2644,23 +3054,24 @@ export class FrontierEngine {
           this.prevPlayerHeadVel.z * dtHeadZ;
         const headDeltaV = headDot < 0 ? Math.hypot(dtHeadX, dtHeadY, dtHeadZ) * 1.15 : 0;
 
+        // Only accumulate truly hard slams (ignores normal gravity flops, rolling & pressing [B] on flat ground)
         const frameImpact = Math.max(torsoDeltaV, headDeltaV);
-        if (frameImpact >= 1.8) {
+        if (frameImpact >= 7.5) {
           this.playerImpactAccum += frameImpact;
         } else {
-          this.playerImpactAccum = Math.max(0, this.playerImpactAccum - rawDt * 24);
+          this.playerImpactAccum = Math.max(0, this.playerImpactAccum - rawDt * 38);
         }
 
-        if (this.playerImpactCooldown <= 0 && this.playerImpactAccum >= 5.4) {
+        if (this.playerImpactCooldown <= 0 && this.playerImpactAccum >= 11.5) {
           const force = this.playerImpactAccum;
           this.playerImpactAccum = 0;
-          this.playerImpactCooldown = 0.22;
-          const dmg = Math.max(4, Math.round((force - 3.6) * 3.8));
+          this.playerImpactCooldown = 0.42;
+          const dmg = Math.min(45, Math.max(4, Math.round((force - 9.0) * 3.2)));
           this.damagePlayer(dmg);
-          this.audio.playImpact(Math.min(1.5, force / 12));
-          this.shakeIntensity = Math.max(this.shakeIntensity, Math.min(0.65, force / 22));
+          this.audio.playImpact(Math.min(1.5, force / 16));
+          this.shakeIntensity = Math.max(this.shakeIntensity, Math.min(0.65, force / 24));
           this.spawnDustBurst(rt.x, rt.y, rt.z, 6);
-          this.pushNotif(`Impact · -${dmg} HP`, 'bounty');
+          this.pushNotif(`Hard Impact · -${dmg} HP`, 'bounty');
         }
       }
       this.prevPlayerTorsoVel.copy(curTorsoV);
@@ -2669,72 +3080,136 @@ export class FrontierEngine {
       return;
     }
 
-    if (this.ridingHorse) {
+    if (this.activeVehicle) {
+      const v = this.activeVehicle;
       this.prevPlayerVy = 0;
       this.playerWasGrounded = true;
-      // Steer horse
-      this.horseYaw -= sideInput * rawDt * 2.2;
-      const targetSpeed = fwdInput > 0 ? (sprinting && this.stamina > 5 ? 18.5 : 10.5) : fwdInput < 0 ? -4.5 : 0;
-      this.horseSpeed = THREE.MathUtils.damp(this.horseSpeed, targetSpeed, 5.5, rawDt);
-      if (sprinting && fwdInput > 0) this.stamina = Math.max(0, this.stamina - rawDt * 11);
-      else this.stamina = Math.min(100, this.stamina + rawDt * 14);
+      v.body.wakeUp();
 
-      const moveDist = this.horseSpeed * rawDt;
-      const nx = THREE.MathUtils.clamp(this.horsePos.x + Math.sin(this.horseYaw) * moveDist, -WORLD_HALF + 20, WORLD_HALF - 20);
-      const nz = THREE.MathUtils.clamp(this.horsePos.z + Math.cos(this.horseYaw) * moveDist, -WORLD_HALF + 20, WORLD_HALF - 20);
+      const vt = v.body.translation();
+      const vr = v.body.rotation();
+      const lv = v.body.linvel();
+      const av = v.body.angvel();
+      _quat.set(vr.x, vr.y, vr.z, vr.w);
 
-      // Avoid clipping through building boxes
-      if (!this.hitsBuilding(nx, nz, 1.0)) {
-        this.horsePos.x = nx;
-        this.horsePos.z = nz;
+      const fwd = _v1.set(0, 0, 1).applyQuaternion(_quat);
+      const right = _v2.set(-1, 0, 0).applyQuaternion(_quat);
+      const up = _v3.set(0, 1, 0).applyQuaternion(_quat);
+
+      const fwdSpeed = v.controller.currentVehicleSpeed();
+      const absFwd = Math.abs(fwdSpeed);
+      const boosting = sprinting && this.stamina > 2 && fwdInput > 0;
+      const handbrake = !!this.keys['Space'];
+      const topSpeed = boosting ? v.boostSpeed : v.maxSpeed;
+
+      if (boosting) this.stamina = Math.max(0, this.stamina - rawDt * 12);
+      else this.stamina = Math.min(100, this.stamina + rawDt * 16);
+
+      // Rapier DynamicRayCastVehicleController engine force, brakes & drift friction
+      let engine = 0;
+      let frontBrake = 0;
+      let rearBrake = 0;
+      const peakForce = boosting ? v.engineForce * 1.45 : v.engineForce;
+
+      if (fwdInput > 0) {
+        if (fwdSpeed < -1.0) {
+          frontBrake = v.maxBrake;
+          rearBrake = v.maxBrake;
+        } else {
+          const speedTaper = THREE.MathUtils.clamp(1 - (fwdSpeed - (topSpeed - 6)) / 10, 0, 1);
+          engine = peakForce * speedTaper;
+        }
+      } else if (fwdInput < 0) {
+        if (fwdSpeed > 1.0) {
+          frontBrake = v.maxBrake;
+          rearBrake = v.maxBrake;
+        } else {
+          const revTaper = THREE.MathUtils.clamp(1 - (Math.abs(fwdSpeed) - 10) / 5, 0, 1);
+          engine = -peakForce * 0.68 * revTaper;
+        }
+      } else {
+        // Gentle rolling resistance when coasting
+        frontBrake = v.maxBrake * 0.14;
+        rearBrake = v.maxBrake * 0.14;
       }
-      this.horsePos.y = groundHeightAt(this.horsePos.x, this.horsePos.z);
 
-      this.playerBody.setTranslation({ x: this.horsePos.x, y: this.horsePos.y + 1.25, z: this.horsePos.z }, true);
-      this.playerRig.root.position.set(this.horsePos.x, this.horsePos.y + 0.34, this.horsePos.z);
-      this.playerRig.root.rotation.y = this.horseYaw;
-      this.playerRig.leftLegPivot.rotation.set(-0.75, 0, -0.32);
-      this.playerRig.rightLegPivot.rotation.set(-0.75, 0, 0.32);
-      this.playerRig.leftKneePivot.rotation.set(0.95, 0, 0);
-      this.playerRig.rightKneePivot.rotation.set(0.95, 0, 0);
-      this.playerRig.leftArmPivot.rotation.set(-0.45, 0, 0);
-      this.playerRig.rightArmPivot.rotation.set(-0.45, 0, 0);
-      this.playerRig.leftElbowPivot.rotation.set(-0.72, 0, 0);
-      this.playerRig.rightElbowPivot.rotation.set(-0.72, 0, 0);
+      if (handbrake) {
+        rearBrake = v.maxBrake * 1.6;
+        engine *= 0.25;
+      }
 
-      // Ramming NPCs on horseback launches them into full articulated ragdolls!
-      if (Math.abs(this.horseSpeed) > 6.5) {
-        const hx = Math.sin(this.horseYaw);
-        const hz = Math.cos(this.horseYaw);
-        for (const npc of this.npcs) {
-          if (npc.state === 'ragdoll' || npc.state === 'dead') continue;
-          const nt = npc.body.translation();
-          const dx = nt.x - this.horsePos.x;
-          const dz = nt.z - this.horsePos.z;
-          if (Math.hypot(dx, dz) < 1.95) {
-            this.audio.playImpact(1.3);
-            this.audio.playScream('horror', 0.6);
-            this.shakeIntensity = Math.max(this.shakeIntensity, 0.25);
-            this.spawnDustBurst(nt.x, nt.y, nt.z, 8);
-            this.popNpcHat(npc, hx * 6, 6, hz * 6);
-            this.carveNpcVoxel(npc, 'torso', _v3.set(nt.x, nt.y + 0.35, nt.z), _v2.set(hx, 0.4, hz), 0.14, false, 8, 'torso');
-            this.enterRagdoll(npc, hx * 520 + (Math.random() - 0.5) * 180, 310, hz * 520 + (Math.random() - 0.5) * 180, 4.0, 'torso');
-            this.speak(npc, pickLine('shove'), 'panic', 3.0);
-            npc.health -= 24;
-            if (npc.health <= 0) {
-              this.killNpc(npc);
-              this.spawnGroundSplatter(nt.x, nt.z, 0.72);
-            }
-          }
+      // Smooth front-wheel steering using Rapier steering radians (positive = left)
+      const maxSteer = v.kind === 'atv' ? 0.56 : 0.48;
+      const steerTarget = -sideInput * maxSteer * (1 - Math.min(0.45, absFwd / 55));
+      v.steerAngle = THREE.MathUtils.damp(v.steerAngle, steerTarget, 10, rawDt);
+
+      // Apply per-wheel controls (AWD 40/60 power split for responsive launches + curb climbing)
+      const rearSlip = handbrake ? 1.15 : v.kind === 'atv' ? 3.0 : 3.2;
+      for (let i = 0; i < 4; i++) {
+        const isFront = i < 2;
+        v.controller.setWheelEngineForce(i, engine * (isFront ? 0.42 : 0.58));
+        v.controller.setWheelBrake(i, isFront ? frontBrake : rearBrake);
+        v.controller.setWheelSteering(i, isFront ? v.steerAngle : 0);
+        if (!isFront) {
+          v.controller.setWheelFrictionSlip(i, rearSlip);
         }
       }
 
-      if (Math.abs(this.horseSpeed) > 1.5) {
-        this.footstepAccum += rawDt * (sprinting ? 4.2 : 2.6);
+      // Subtle anti-flip recovery only if heavily rolled onto roof/side
+      if (up.y < 0.25) {
+        v.body.setAngvel(
+          {
+            x: THREE.MathUtils.damp(av.x, -fwd.y * 5.5, 4, rawDt),
+            y: av.y * 0.9,
+            z: THREE.MathUtils.damp(av.z, right.y * 5.5, 4, rawDt),
+          },
+          true,
+        );
+      }
+
+      // World boundary gentle clamp
+      if (Math.abs(vt.x) > WORLD_HALF - 18 || Math.abs(vt.z) > WORLD_HALF - 18) {
+        const cx = THREE.MathUtils.clamp(vt.x, -WORLD_HALF + 18, WORLD_HALF - 18);
+        const cz = THREE.MathUtils.clamp(vt.z, -WORLD_HALF + 18, WORLD_HALF - 18);
+        v.body.setTranslation({ x: cx, y: vt.y, z: cz }, true);
+        v.body.setLinvel({ x: lv.x * -0.2, y: lv.y, z: lv.z * -0.2 }, true);
+      }
+
+      // Gently trail camera behind car heading when driving forward
+      if (fwdInput > 0 && fwdSpeed > 2.2) {
+        const desiredCamYaw = Math.atan2(fwd.x, fwd.z) + Math.PI;
+        this.cameraYaw = this.lerpAngle(this.cameraYaw, desiredCamYaw, rawDt * 2.2);
+      }
+
+      // Sync mounted playerBody to vehicle seat
+      this.playerBody.setTranslation({ x: vt.x, y: vt.y + 0.55, z: vt.z }, true);
+      this.playerBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
+
+      if (v.kind === 'atv') {
+        const seatY = vt.y - v.halfH + 0.34;
+        this.playerRig.root.visible = true;
+        this.playerRig.root.position.set(vt.x, seatY, vt.z);
+        this.playerRig.root.quaternion.copy(_quat);
+        this.playerRig.leftLegPivot.rotation.set(-0.75, 0, -0.32);
+        this.playerRig.rightLegPivot.rotation.set(-0.75, 0, 0.32);
+        this.playerRig.leftKneePivot.rotation.set(0.95, 0, 0);
+        this.playerRig.rightKneePivot.rotation.set(0.95, 0, 0);
+        this.playerRig.leftArmPivot.rotation.set(-0.45, 0, 0);
+        this.playerRig.rightArmPivot.rotation.set(-0.45, 0, 0);
+        this.playerRig.leftElbowPivot.rotation.set(-0.72, 0, 0);
+        this.playerRig.rightElbowPivot.rotation.set(-0.72, 0, 0);
+      } else {
+        this.playerRig.root.visible = false;
+      }
+
+      // Tire dust & drift smoke
+      if (absFwd > 2.0 || (handbrake && absFwd > 1.0)) {
+        this.footstepAccum += rawDt * (handbrake ? 14 : boosting ? 7 : 3.5);
         if (this.footstepAccum >= 1) {
           this.footstepAccum = 0;
-          this.audio.playFootstep(true);
-          this.spawnDustBurst(this.horsePos.x, this.horsePos.y + 0.1, this.horsePos.z, 2);
+          const rearX = vt.x - fwd.x * (v.halfL * 0.72);
+          const rearZ = vt.z - fwd.z * (v.halfL * 0.72);
+          this.spawnDustBurst(rearX, vt.y - v.halfH + 0.12, rearZ, handbrake ? 4 : 2);
         }
       }
       return;
@@ -2776,12 +3251,12 @@ export class FrontierEngine {
     const gY = groundHeightAt(pt.x, pt.z);
     const grounded = pt.y - gY < 1.18;
 
-    // On-foot fall damage when landing hard from height
-    if (!this.playerWasGrounded && grounded && this.prevPlayerVy < -9.5) {
-      const dmg = Math.max(4, Math.round((Math.abs(this.prevPlayerVy) - 8.2) * 3.8));
+    // On-foot fall damage only when landing hard from tall drops (never on normal jumps/curbs)
+    if (!this.playerWasGrounded && grounded && this.prevPlayerVy < -14.0) {
+      const dmg = Math.min(60, Math.max(4, Math.round((Math.abs(this.prevPlayerVy) - 12.5) * 3.5)));
       this.damagePlayer(dmg);
-      this.audio.playImpact(Math.min(1.4, Math.abs(this.prevPlayerVy) / 13));
-      this.shakeIntensity = Math.max(this.shakeIntensity, this.prevPlayerVy < -16.5 ? 0.6 : 0.35);
+      this.audio.playImpact(Math.min(1.4, Math.abs(this.prevPlayerVy) / 16));
+      this.shakeIntensity = Math.max(this.shakeIntensity, this.prevPlayerVy < -19 ? 0.6 : 0.35);
       this.spawnDustBurst(pt.x, gY + 0.15, pt.z, 7);
       this.pushNotif(`Fall damage · -${dmg} HP`, 'bounty');
     }
@@ -2796,9 +3271,11 @@ export class FrontierEngine {
 
     this.playerBody.setLinvel({ x: vx, y: vy, z: vz }, true);
 
-    // Sync player visual rig with articulated knees and elbows
+    // Sync player visual rig upright with articulated knees and elbows
     this.playerRig.root.position.set(pt.x, pt.y - 0.88, pt.z);
-    this.playerRig.root.rotation.y = this.playerYaw;
+    this.playerRig.root.rotation.set(0, this.playerYaw, 0);
+    this.playerRig.bodyPivot.rotation.set(0, 0, 0);
+    this.playerRig.headPivot.rotation.set(0, 0, 0);
     const moving = len > 0.01;
     const swing = moving ? Math.sin(this.playerWalkCycle) * (sprinting ? 0.72 : 0.48) : 0;
     const kneeFlexL = moving ? Math.max(0.08, Math.cos(this.playerWalkCycle) * (sprinting ? 0.85 : 0.48) + 0.12) : 0.04;
@@ -2821,39 +3298,179 @@ export class FrontierEngine {
   }
 
   private updateHorse(dt: number) {
-    if (this.horseWhistleTarget && !this.ridingHorse) {
-      const p = this.getPlayerPos();
-      const dx = p.x - this.horsePos.x;
-      const dz = p.z - this.horsePos.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist < 3.4) {
-        this.horseWhistleTarget = false;
-        this.horseSpeed = 0;
-      } else {
-        this.horseYaw = Math.atan2(dx, dz);
-        this.horseSpeed = Math.min(13, dist * 1.4);
-        this.horsePos.x += (dx / dist) * this.horseSpeed * dt;
-        this.horsePos.z += (dz / dist) * this.horseSpeed * dt;
-        this.horsePos.y = groundHeightAt(this.horsePos.x, this.horsePos.z);
-      }
-    }
+    // Sync, drive autopilot call, detect real 3D vector car crashes, spin wheels & hit NPCs for ALL physics vehicles!
+    for (const v of this.vehicles) {
+      if (v.crashCooldown > 0) v.crashCooldown -= dt;
+      const vt = v.body.translation();
+      const vr = v.body.rotation();
+      const lv = v.body.linvel();
+      _quat.set(vr.x, vr.y, vr.z, vr.w);
 
-    this.horseRig.root.position.copy(this.horsePos);
-    this.horseRig.root.rotation.y = this.horseYaw;
-    if (Math.abs(this.horseSpeed) > 0.25) {
-      // Spin all 4 ATV wheels smoothly forward/backward
-      const wheelSpin = dt * this.horseSpeed * 2.4;
-      for (const w of this.horseRig.legs) w.rotation.x += wheelSpin;
-      // Subtle chassis suspension rumble over terrain
-      this.horseRig.body.position.y = 0.66 + Math.sin(this.elapsed * 26) * 0.012;
-      const steer = this.ridingHorse ? ((this.keys['KeyA'] || this.keys['ArrowLeft'] ? 1 : 0) - (this.keys['KeyD'] || this.keys['ArrowRight'] ? 1 : 0)) : 0;
-      this.horseRig.neckPivot.rotation.y = THREE.MathUtils.damp(this.horseRig.neckPivot.rotation.y, steer * 0.35, 10, dt);
-      this.horseRig.neckPivot.rotation.x = 0;
-      this.horseRig.tailPivot.rotation.z = Math.sin(this.elapsed * 18) * 0.06;
-    } else {
-      this.horseRig.body.position.y = 0.66;
-      this.horseRig.neckPivot.rotation.y = THREE.MathUtils.damp(this.horseRig.neckPivot.rotation.y, 0, 10, dt);
-      this.horseRig.tailPivot.rotation.z = Math.sin(this.elapsed * 2.5) * 0.025;
+      // Call ATV autopilot driving force
+      if (v.whistleTarget && this.activeVehicle !== v) {
+        const p = this.getPlayerPos();
+        const dx = p.x - vt.x;
+        const dz = p.z - vt.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 4.0) {
+          v.whistleTarget = false;
+        } else {
+          const desiredYaw = Math.atan2(dx, dz);
+          const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), desiredYaw);
+          v.body.setRotation({ x: q.x, y: q.y, z: q.z, w: q.w }, true);
+          const sp = Math.min(14, dist * 1.3);
+          v.body.setLinvel({ x: (dx / dist) * sp, y: lv.y, z: (dz / dist) * sp }, true);
+        }
+      }
+
+      // Zero engine & apply light parking brake on unattended vehicles
+      if (this.activeVehicle !== v && !v.whistleTarget) {
+        for (let i = 0; i < 4; i++) {
+          v.controller.setWheelEngineForce(i, 0);
+          v.controller.setWheelBrake(i, v.maxBrake * 0.25);
+          v.controller.setWheelSteering(i, 0);
+        }
+      }
+
+      // Step Rapier's DynamicRayCastVehicleController for suspension, traction & steering
+      if (this.activeVehicle === v || v.whistleTarget || !v.body.isSleeping()) {
+        const selfHandle = v.chassisCollider.handle;
+        const playerHandle = this.playerCollider?.handle;
+        v.controller.updateVehicle(dt, undefined, undefined, (col) => {
+          return col.handle !== selfHandle && col.handle !== playerHandle;
+        });
+      }
+
+      // Sync visual mesh directly to Rapier3D physics body
+      v.root.position.set(vt.x, vt.y, vt.z);
+      v.root.quaternion.copy(_quat);
+
+      const fwd = _v1.set(0, 0, 1).applyQuaternion(_quat);
+      const fwdSpeed = v.controller.currentVehicleSpeed();
+      const absSpeed = Math.hypot(lv.x, lv.y, lv.z);
+      v.speed = fwdSpeed;
+
+      // Animate all 4 wheels from Rapier's real suspension travel, steering angle & spin!
+      for (let i = 0; i < 4; i++) {
+        const suspLen = v.controller.wheelSuspensionLength(i) ?? v.suspRest;
+        const steer = v.controller.wheelSteering(i) ?? 0;
+        const rot = v.controller.wheelRotation(i) ?? 0;
+        const w = v.wheels[i];
+        w.position.y = v.wheelConn[i].y - suspLen;
+        w.rotation.y = steer;
+        w.rotation.x = rot;
+      }
+      if (v.atvRig) {
+        v.atvRig.neckPivot.rotation.y = v.controller.wheelSteering(0) ?? 0;
+      }
+
+      // Keep horsePos synced to ATV for minimap blip
+      if (v === this.atvVehicle) {
+        this.horsePos.set(vt.x, vt.y, vt.z);
+      }
+
+      // True 3D vector deceleration crash detection (poles, trees, barriers, walls, other cars!)
+      if (v.hasPrevVel) {
+        const dvx = lv.x - v.prevVel.x;
+        const dvy = lv.y - v.prevVel.y;
+        const dvz = lv.z - v.prevVel.z;
+        const dot = v.prevVel.x * dvx + v.prevVel.y * dvy + v.prevVel.z * dvz;
+        const decel = dot < 0 ? Math.hypot(dvx, dvy, dvz) : 0;
+
+        if (decel >= 4.8 && v.crashCooldown <= 0) {
+          v.crashCooldown = 0.28;
+          const sev = THREE.MathUtils.clamp((decel - 4.0) / 14, 0.28, 1.5);
+          this.audio.playCarCrash(sev);
+          const impactX = vt.x + fwd.x * (v.halfL * 0.75);
+          const impactY = vt.y + 0.15;
+          const impactZ = vt.z + fwd.z * (v.halfL * 0.75);
+          this.applyVehicleDamage(v, Math.round(10 + sev * 26), impactX, impactY, impactZ, sev);
+
+          if (this.activeVehicle === v) {
+            this.shakeIntensity = Math.max(this.shakeIntensity, Math.min(0.85, sev * 0.65));
+            if (decel >= 8.5) {
+              const dmg = Math.max(5, Math.round((decel - 7.0) * 2.6));
+              this.damagePlayer(dmg);
+              this.pushNotif(`Car crash · -${dmg} HP`, 'bounty');
+            }
+            // Extreme crash ejects player out into ragdoll!
+            if (decel >= 18.5 && !this.playerDead) {
+              this.toggleMountHorse();
+              this.togglePlayerRagdoll();
+              if (this.playerRagdoll) {
+                this.playerRagdoll.applyImpulseToZone('torso', v.prevVel.x * 16, 220, v.prevVel.z * 16);
+              }
+            }
+          }
+          // Nearby NPCs react to loud crashes
+          for (const npc of this.npcs) {
+            if (npc.state === 'dead' || npc.state === 'ragdoll') continue;
+            const nt = npc.body.translation();
+            if (Math.hypot(nt.x - vt.x, nt.z - vt.z) < 16 && npc.speechTimer <= 0) {
+              this.speak(npc, pickLine('crash'), 'panic', 2.8);
+              if (npc.profile.role === 'townsfolk' && sev > 0.7) {
+                npc.state = 'flee';
+                npc.stateTimer = 5;
+              }
+            }
+          }
+        }
+      }
+      v.prevVel.set(lv.x, lv.y, lv.z);
+      v.hasPrevVel = true;
+
+      // Engine smoke & fire embers on crashed cars!
+      if (v.damage >= 35) {
+        v.smokeTimer -= dt;
+        if (v.smokeTimer <= 0) {
+          v.smokeTimer = v.damage >= 75 ? 0.08 : 0.16;
+          const hood = _v2.set(0, 0.45, v.halfL * 0.55).applyQuaternion(_quat);
+          const isFire = v.damage >= 78 && Math.random() < 0.35;
+          this.spawnPooledParticle(
+            vt.x + hood.x,
+            vt.y + hood.y,
+            vt.z + hood.z,
+            (Math.random() - 0.5) * 1.1,
+            2.2 + Math.random() * 1.6,
+            (Math.random() - 0.5) * 1.1,
+            isFire ? 0.25 : 0.36 + (v.damage / 100) * 0.24,
+            isFire ? 0xff7a1a : v.damage >= 70 ? 0x262626 : 0x9ca3af,
+            isFire ? 0.85 : 0.52,
+            isFire ? 0.32 : 1.1,
+            -1.4,
+            1.6,
+          );
+        }
+      }
+
+      // Any fast-moving vehicle (driven OR tumbling wreck!) rams NPCs into articulated ragdolls!
+      if (absSpeed > 3.6) {
+        const hitRadius = v.kind === 'atv' ? 1.85 : 2.35;
+        for (const npc of this.npcs) {
+          if (npc.state === 'ragdoll' || npc.state === 'dead') continue;
+          const nt = npc.body.translation();
+          const dx = nt.x - vt.x;
+          const dz = nt.z - vt.z;
+          if (Math.hypot(dx, dz) < hitRadius) {
+            const spd = Math.max(4, absSpeed);
+            const dirX = lv.x / spd;
+            const dirZ = lv.z / spd;
+            this.audio.playCarCrash(Math.min(1.1, spd / 16));
+            this.audio.playScream('horror', 0.65);
+            this.shakeIntensity = Math.max(this.shakeIntensity, 0.28);
+            this.popNpcHat(npc, dirX * 7, 6.5, dirZ * 7);
+            this.carveNpcVoxel(npc, 'torso', _v3.set(nt.x, nt.y + 0.35, nt.z), _v2.set(dirX, 0.4, dirZ), 0.16, spd > 10, 9, 'torso');
+            const launch = Math.min(1100, 320 + spd * 42);
+            this.enterRagdoll(npc, dirX * launch, 240 + spd * 14, dirZ * launch, 4.2, 'torso');
+            this.speak(npc, pickLine('crash'), 'panic', 3.0);
+            npc.health -= Math.round(14 + spd * 2.1);
+            if (npc.health <= 0) {
+              this.killNpc(npc);
+              this.spawnGroundSplatter(nt.x, nt.z, 0.8);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -2912,24 +3529,24 @@ export class FrontierEngine {
             const frameImpact = Math.max(torsoDeltaV, headDeltaV);
             npc.prevTorsoVel.copy(curTorsoV);
             npc.prevHeadVel.copy(curHeadV);
-            if (frameImpact >= 1.8) {
+            if (frameImpact >= 6.8) {
               npc.impactAccum += frameImpact;
             } else {
-              npc.impactAccum = Math.max(0, npc.impactAccum - dt * 24);
+              npc.impactAccum = Math.max(0, npc.impactAccum - dt * 36);
             }
 
-            if (npc.impactCooldown <= 0 && npc.impactAccum >= 5.2) {
+            if (npc.impactCooldown <= 0 && npc.impactAccum >= 10.5) {
               const force = npc.impactAccum;
               npc.impactAccum = 0;
-              npc.impactCooldown = 0.22;
-              const dmg = Math.max(5, Math.round((force - 3.4) * 4.0));
+              npc.impactCooldown = 0.35;
+              const dmg = Math.max(5, Math.round((force - 8.2) * 3.4));
               npc.health -= dmg;
-              this.audio.playImpact(Math.min(1.4, force / 12));
+              this.audio.playImpact(Math.min(1.4, force / 16));
               if (dmg >= 14) {
                 this.audio.playScream(headStruck || dmg >= 22 ? 'horror' : 'pain', 0.48);
               }
               this.spawnDustBurst(rt.x, rt.y, rt.z, 5);
-              if (dmg >= 10) {
+              if (dmg >= 14) {
                 const hitZone: HitZone = headStruck ? 'head' : 'torso';
                 const hitPt = headStruck ? npc.ragdoll.getHeadPosition(_v4) : _v4.set(rt.x, rt.y, rt.z);
                 this.carveNpcVoxel(
@@ -3065,21 +3682,40 @@ export class FrontierEngine {
         npc.stateTimer -= dt;
         if (npc.stateTimer <= 0 || distToP > 55) npc.state = 'patrol';
       } else if (npc.state === 'fight') {
-        targetYaw = Math.atan2(dxToP, dzToP);
-        npc.rig.leftArmPivot.rotation.x = -0.65;
-        npc.rig.leftElbowPivot.rotation.x = -1.3;
-        npc.rig.rightArmPivot.rotation.x = -0.55;
-        npc.rig.rightElbowPivot.rotation.x = -1.15;
-        if (distToP > 2.2) {
-          moveSpeed = npc.limping ? 2.5 : 5.4;
-        } else if (npc.attackCooldown <= 0) {
-          npc.attackCooldown = 1.1;
-          npc.rig.rightArmPivot.rotation.x = -1.55;
-          npc.rig.rightElbowPivot.rotation.x = -0.18;
-          this.audio.playImpact(0.7);
-          this.damagePlayer(8);
+        if (this.playerDead || distToP > 32) {
+          npc.state = 'patrol';
+        } else {
+          targetYaw = Math.atan2(dxToP, dzToP);
+          npc.rig.leftArmPivot.rotation.x = -0.65;
+          npc.rig.leftElbowPivot.rotation.x = -1.3;
+          npc.rig.rightArmPivot.rotation.x = -0.55;
+          npc.rig.rightElbowPivot.rotation.x = -1.15;
+          if (distToP > 2.2) {
+            moveSpeed = npc.limping ? 2.5 : 5.4;
+          } else if (npc.attackCooldown <= 0) {
+            npc.attackCooldown = 1.1;
+            npc.rig.rightArmPivot.rotation.x = -1.55;
+            npc.rig.rightElbowPivot.rotation.x = -0.18;
+            this.audio.playImpact(0.8);
+            this.shakeIntensity = Math.max(this.shakeIntensity, 0.2);
+            if (!this.activeVehicle && !this.playerRagdoll) {
+              const lenP = Math.max(0.01, distToP);
+              this.playerBody.applyImpulse(
+                { x: (dxToP / lenP) * 210, y: 80, z: (dzToP / lenP) * 210 },
+                true,
+              );
+            } else if (this.playerRagdoll) {
+              const lenP = Math.max(0.01, distToP);
+              this.playerRagdoll.applyImpulseToZone(
+                'torso',
+                (dxToP / lenP) * 140,
+                75,
+                (dzToP / lenP) * 140,
+              );
+            }
+            this.damagePlayer(8);
+          }
         }
-        if (distToP > 32) npc.state = 'patrol';
       } else if (npc.state === 'shoot') {
         targetYaw = Math.atan2(dxToP, dzToP);
         npc.rig.rightArmPivot.rotation.x = -1.5;
@@ -3122,7 +3758,24 @@ export class FrontierEngine {
           moveSpeed = npc.limping ? 1.1 : 1.75;
         }
 
-        // Lawmen auto-engage if player is Wanted
+        // Ambient street trash-talk: provoking NPCs swear at you and square up to punch you!
+        npc.swearCooldown -= dt;
+        if (npc.swearCooldown <= 0 && distToP < 15 && !this.playerDead && npc.speechTimer <= 0) {
+          const isHotHead = npc.profile.role === 'brawler' || npc.profile.role === 'outlaw' || npc.profile.temper > 0.55;
+          npc.swearCooldown = isHotHead ? 9 + Math.random() * 10 : 18 + Math.random() * 18;
+          if (isHotHead ? Math.random() < 0.72 : Math.random() < 0.32) {
+            this.speak(npc, pickLine('provoke_swear'), 'hostile', 3.4);
+            npc.yaw = Math.atan2(dxToP, dzToP);
+            if (!this.activeVehicle) {
+              npc.state = 'fight';
+              npc.stateTimer = 14;
+              npc.disposition = Math.max(-100, npc.disposition - 35);
+              npc.attackCooldown = 0.7;
+            }
+          }
+        }
+
+        // Police auto-engage if player is Wanted
         if ((npc.profile.role === 'sheriff' || npc.profile.role === 'deputy') && this.wantedLevel > 0 && distToP < 36) {
           npc.state = 'shoot';
           this.speak(npc, pickLine('shoot_law'), 'hostile');
@@ -3204,37 +3857,9 @@ export class FrontierEngine {
     this.lassoLine.geometry.attributes.position.needsUpdate = true;
   }
 
-  private updateDynamite(dt: number) {
-    let lit = false;
-    for (let i = this.activeDynamites.length - 1; i >= 0; i--) {
-      const d = this.activeDynamites[i];
-      d.fuse -= dt;
-      const t = d.body.translation();
-      const r = d.body.rotation();
-      d.mesh.position.set(t.x, t.y, t.z);
-      d.mesh.quaternion.set(r.x, r.y, r.z, r.w);
-      if (!lit) {
-        this.dynamiteLight.position.set(t.x, t.y + 0.25, t.z);
-        this.dynamiteLight.intensity = 4 + Math.sin(this.elapsed * 32) * 3.5;
-        lit = true;
-      }
-
-      if (d.fuse <= 0) {
-        this.scene.remove(d.mesh);
-        this.rapierWorld.removeRigidBody(d.body);
-        this.activeDynamites.splice(i, 1);
-        this.triggerExplosion(t.x, t.y, t.z);
-      }
-    }
-    if (!lit && this.dynamiteLight.intensity !== 0) {
-      this.dynamiteLight.intensity = 0;
-    }
-  }
-
   private syncDynamicProps(dt: number) {
     for (let i = this.props.length - 1; i >= 0; i--) {
       const p = this.props[i];
-      if (p.exploded) continue;
       const t = p.body.translation();
       const r = p.body.rotation();
       p.mesh.position.set(t.x, t.y, t.z);
@@ -3342,6 +3967,14 @@ export class FrontierEngine {
 
   private updateCamera(rawDt: number) {
     if (!this.started) {
+      if (this.customizeOpen && this.playerRig) {
+        // Close-up live 3D player showcase while customizing on start screen
+        const p = this.playerRig.root.position;
+        this.playerRig.root.rotation.y += rawDt * 0.45;
+        this.camera.position.set(p.x + 2.2, p.y + 1.55, p.z + 3.4);
+        this.camera.lookAt(p.x + 0.55, p.y + 1.15, p.z);
+        return;
+      }
       const cx = Math.sin(this.cameraYaw) * 28;
       const cz = Math.cos(this.cameraYaw) * 28 - 4;
       this.camera.position.set(cx, groundHeightAt(cx, cz) + 9.5, cz);
@@ -3349,14 +3982,33 @@ export class FrontierEngine {
       return;
     }
 
+    if (this.playerDead) {
+      // Iconic GTA 4 death camera: slowly pulls upward & orbits the tumbling ragdoll!
+      const p = this.getPlayerPos();
+      const dist = 4.2 + this.deathFade * 4.5;
+      const height = 2.0 + this.deathFade * 4.2;
+      _camTarget.set(p.x, p.y + 0.4, p.z);
+      const dx = p.x + Math.sin(this.deathOrbitAngle) * dist;
+      const dz = p.z + Math.cos(this.deathOrbitAngle) * dist;
+      const dy = Math.max(groundHeightAt(dx, dz) + 1.0, p.y + height);
+      _desiredCamPos.set(dx, dy, dz);
+      this.camera.position.lerp(_desiredCamPos, 1 - Math.exp(-rawDt * 5));
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 52, 4, rawDt);
+      this.camera.updateProjectionMatrix();
+      this.camera.lookAt(_camTarget);
+      return;
+    }
+
     const p = this.getPlayerPos();
-    const targetDist = this.isAiming ? 2.6 : this.ridingHorse ? 7.2 : 5.4;
-    const targetHeight = this.isAiming ? 1.55 : this.ridingHorse ? 2.85 : 2.15;
-    const sideOffset = this.isAiming ? 0.95 : 0.45;
+    const inSedan = this.activeVehicle?.kind === 'sedan';
+    const inVehicle = !!this.activeVehicle;
+    const targetDist = this.isAiming ? 2.6 : inSedan ? 8.6 : inVehicle ? 6.8 : 5.4;
+    const targetHeight = this.isAiming ? 1.55 : inSedan ? 3.2 : inVehicle ? 2.6 : 2.15;
+    const sideOffset = this.isAiming ? 0.95 : inVehicle ? 0 : 0.45;
 
     _camTarget.set(
       p.x + Math.cos(this.cameraYaw) * sideOffset,
-      p.y + (this.ridingHorse ? 2.0 : 1.0),
+      p.y + (inSedan ? 1.2 : inVehicle ? 1.1 : 1.0),
       p.z - Math.sin(this.cameraYaw) * sideOffset,
     );
 
@@ -3369,8 +4021,9 @@ export class FrontierEngine {
     _desiredCamPos.set(desiredX, desiredY, desiredZ);
     this.camera.position.lerp(_desiredCamPos, 1 - Math.exp(-rawDt * 14));
 
-    // Camera FOV widening on gallop / tighten on aim
-    const targetFov = this.isAiming ? 44 : this.ridingHorse && Math.abs(this.horseSpeed) > 12 ? 70 : 60;
+    // Camera FOV widening at high vehicle speed / tighten on aim
+    const vehSpeed = this.activeVehicle ? Math.abs(this.activeVehicle.speed) : 0;
+    const targetFov = this.isAiming ? 44 : inVehicle ? Math.min(76, 60 + Math.max(0, vehSpeed - 8) * 0.55) : 60;
     this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 8, rawDt);
     this.camera.updateProjectionMatrix();
 
@@ -3416,11 +4069,14 @@ export class FrontierEngine {
         for (const vp of npc.rig.voxelSet.all) vp.dispose();
       }
     }
+    for (const v of this.vehicles) {
+      try {
+        this.rapierWorld?.removeVehicleController(v.controller);
+      } catch {
+        // Ignore already-freed controllers
+      }
+    }
     this.cleanupListeners();
-    this.dynamiteStickGeo?.dispose();
-    this.dynamiteStickMat?.dispose();
-    this.dynamiteSparkGeo?.dispose();
-    this.dynamiteSparkMat?.dispose();
     this.particleGeo?.dispose();
     this.voxelGeo?.dispose();
     this.splatterGeo?.dispose();

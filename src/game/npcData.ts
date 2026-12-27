@@ -350,10 +350,28 @@ export const NPC_LINES = {
   dead: [
     '…',
   ],
+  provoke_swear: [
+    'What the hell you looking at, jackass?',
+    'Get the fuck out of my face!',
+    'Hey asshole, watch where you’re walking!',
+    'You’re a goddamn idiot, pal!',
+    'Kiss my ass, moron!',
+    'Fuck off before I drop you!',
+    'Yeah, keep walking, shithead!',
+    'Mind your own fucking business!',
+    'What a dumbass…',
+    'Try me, bitch!',
+  ],
+  crash: [
+    'Holy shit! Watch the car!',
+    'You crazy bastard! You hit it!',
+    'What the fuck was that?!',
+    'Call a tow truck, damn it!',
+  ],
   explosion: [
-    'GRENADE! Take cover!',
-    'Get back! Frag out!',
-    'It’s gonna blow!',
+    'Holy shit! Run!',
+    'Watch out!',
+    'Oh damn!',
   ],
 };
 
