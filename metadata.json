@@ -1,0 +1,6 @@
+{
+  "name": "Red Mesa Frontier",
+  "description": "An open-world 3D Western frontier sandbox powered by Rapier3D physics with reactive RDR1-style NPCs, witness and honor systems, lasso physics, ridable horses, dynamite, and Dead Eye slow motion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
