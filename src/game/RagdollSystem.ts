@@ -61,6 +61,12 @@ const _proj = new THREE.Vector3();
 const _downTarget = new THREE.Vector3();
 const _limbDir = new THREE.Vector3();
 const _braceTorque = new THREE.Vector3();
+const _targetWorld = new THREE.Vector3();
+const _limbPos = new THREE.Vector3();
+const _woundPos = new THREE.Vector3();
+const _desiredDir = new THREE.Vector3();
+const _stepFwd = new THREE.Vector3();
+const _torsoRight = new THREE.Vector3();
 
 function readQuat(r: RAPIER.Rotation, out: THREE.Quaternion): THREE.Quaternion {
   return out.set(r.x, r.y, r.z, r.w);
@@ -92,7 +98,10 @@ export class ArticulatedRagdoll {
   private scene: THREE.Scene;
   private age = 0;
   private hitZone: HitZone | 'blast' = 'torso';
+  private impactDir = new THREE.Vector3(0, 0, 1);
+  private muscleTone = 1.0;
   private stridePhase: number;
+  private painPhase: number;
   private deadMotorsRelaxed = false;
   private syncedWhileSleeping = false;
   public disposed = false;
@@ -103,11 +112,19 @@ export class ArticulatedRagdoll {
     rig: HumanoidRig,
     baseVelocity: { x: number; y: number; z: number } = { x: 0, y: 0, z: 0 },
     hitZone: HitZone | 'blast' = 'torso',
+    impactDir?: { x: number; y: number; z: number },
   ) {
     this.world = world;
     this.scene = scene;
     this.hitZone = hitZone;
     this.stridePhase = Math.random() * Math.PI * 2;
+    this.painPhase = Math.random() * Math.PI * 2;
+    if (impactDir) {
+      this.impactDir.set(impactDir.x, 0, impactDir.z);
+      if (this.impactDir.lengthSq() > 1e-4) this.impactDir.normalize();
+      else this.impactDir.set(0, 0, 1);
+    }
+    this.muscleTone = hitZone === 'head' ? 0.55 : hitZone === 'blast' ? 0.72 : 1.0;
 
     rig.root.updateMatrixWorld(true);
     rig.contactShadow.visible = false;
@@ -348,10 +365,18 @@ export class ArticulatedRagdoll {
     ];
   }
 
-  public setHitZone(zone: HitZone | 'blast') {
+  public setHitZone(zone: HitZone | 'blast', dir?: { x: number; y: number; z: number }) {
     this.hitZone = zone;
+    if (dir) {
+      this.impactDir.set(dir.x, 0, dir.z);
+      if (this.impactDir.lengthSq() > 1e-4) this.impactDir.normalize();
+      else this.impactDir.set(0, 0, 1);
+    }
+    this.muscleTone = zone === 'head' ? 0.55 : zone === 'blast' ? 0.72 : 1.0;
     this.age = 0;
+    this.deadMotorsRelaxed = false;
     this.syncedWhileSleeping = false;
+    for (const p of this.partList) p.body.wakeUp();
   }
 
   public getAge(): number {
@@ -458,7 +483,7 @@ export class ArticulatedRagdoll {
   /**
    * Runs every frame: enforces swing-twist cone joint limits + simple Euphoria active ragdoll muscles.
    */
-  public update(dt: number, alive: boolean, elapsed: number) {
+  public update(dt: number, alive: boolean, elapsed: number, groundY?: number) {
     if (this.disposed) return;
     this.age += dt;
     // Completely skip solver/torque work once a dead ragdoll has settled to sleep
@@ -581,121 +606,241 @@ export class ArticulatedRagdoll {
       );
     };
 
+    // 3D directional PD aiming helper: points a limb's local axis smoothly toward a world direction vector
+    const aimLimbDir = (
+      part: RagdollPart,
+      localAxisX: number,
+      localAxisY: number,
+      localAxisZ: number,
+      targetDir: THREE.Vector3,
+      strength: number,
+      damp: number,
+      dtSec: number,
+      maxTorque = 52,
+    ) => {
+      if (strength <= 0.05 || targetDir.lengthSq() < 1e-5) return;
+      readQuat(part.body.rotation(), _qChild);
+      readVec(part.body.angvel(), _wChild);
+      _limbDir.set(localAxisX, localAxisY, localAxisZ).applyQuaternion(_qChild).normalize();
+      _desiredDir.copy(targetDir).normalize();
+      _braceTorque.crossVectors(_limbDir, _desiredDir);
+      const dot = THREE.MathUtils.clamp(_limbDir.dot(_desiredDir), -1, 1);
+      // Strengthen torque cleanly when limb is past 90 degrees from target
+      const boost = dot < 0 ? 1.45 : 1.0;
+      _torque.copy(_braceTorque).multiplyScalar(strength * boost);
+      _torque.addScaledVector(_wChild, -damp);
+      if (_torque.lengthSq() > maxTorque * maxTorque) _torque.setLength(maxTorque);
+      part.body.applyTorqueImpulse(
+        { x: _torque.x * dtSec, y: _torque.y * dtSec, z: _torque.z * dtSec },
+        true,
+      );
+    };
+
     if (!alive) {
-      // Relax all motors once on dead ragdolls (only joint limits remain active while moving!)
+      // Rapid neuromuscular failure -> complete dead-weight flaccidity (GTA 4 / RDR2 limp death!)
+      this.muscleTone = Math.max(0, this.muscleTone - clampedDt * 8.5);
       if (!this.deadMotorsRelaxed) {
-        setHingeMotor(this.elbowJointL, 0, 0, 0.25);
-        setHingeMotor(this.elbowJointR, 0, 0, 0.25);
-        setHingeMotor(this.kneeJointL, 0, 0, 0.30);
-        setHingeMotor(this.kneeJointR, 0, 0, 0.30);
+        setHingeMotor(this.elbowJointL, 0, 0, 0.22);
+        setHingeMotor(this.elbowJointR, 0, 0, 0.22);
+        setHingeMotor(this.kneeJointL, 0, 0, 0.26);
+        setHingeMotor(this.kneeJointR, 0, 0, 0.26);
         this.deadMotorsRelaxed = true;
       }
       return;
     }
     this.deadMotorsRelaxed = false;
 
+    // Fade neuromuscular muscle tone realistically while stunned/hit
+    const toneDecay = this.hitZone === 'head' ? 1.35 : this.hitZone === 'blast' ? 0.55 : 0.16;
+    const minConsciousTone = this.hitZone === 'head' ? 0.08 : 0.28;
+    this.muscleTone = Math.max(minConsciousTone, this.muscleTone - clampedDt * toneDecay);
+    const tone = this.muscleTone;
+
+    const torsoPos = torsoBody.translation();
     const linVel = torsoBody.linvel();
     const speed = Math.hypot(linVel.x, linVel.z);
     _torsoUp.copy(_upWorld).applyQuaternion(_qParent);
+    _torsoRight.set(1, 0, 0).applyQuaternion(_qParent);
     const uprightDot = _torsoUp.y; // 1 = standing upright, 0 = flat on ground
-    const isFalling = linVel.y < -1.4 || (uprightDot < 0.72 && this.age < 1.3);
+    const heightAboveGround = groundY !== undefined ? torsoPos.y - groundY : 0.9;
+    const isFalling =
+      (linVel.y < -1.15 && heightAboveGround < 2.1) ||
+      (uprightDot < 0.68 && this.age < 1.9);
 
-    // Phase A: Early balance & stumble reflex (first 0.85s after hit/shove)
-    if (this.age < 0.85 && this.hitZone !== 'blast' && this.hitZone !== 'head') {
-      const balanceFade = 1 - this.age / 0.85;
-      _axis.crossVectors(_torsoUp, _upWorld);
-      const balanceStrength = this.hitZone === 'leg' ? 14 : 26;
+    // Phase A: Inverted-Pendulum Active Balance & Reactive Euphoria Stagger Stepping
+    if (
+      this.age < 1.35 &&
+      tone > 0.24 &&
+      this.hitZone !== 'blast' &&
+      this.hitZone !== 'head' &&
+      uprightDot > 0.35
+    ) {
+      const balanceFade = (1 - this.age / 1.35) * tone;
+      // Predictive lean correction: resist tipping & gently bias upright toward incoming fall momentum
+      const velTiltX = THREE.MathUtils.clamp(-linVel.z * 0.045, -0.25, 0.25);
+      const velTiltZ = THREE.MathUtils.clamp(linVel.x * 0.045, -0.25, 0.25);
+      _targetWorld.set(velTiltZ, 1.0, velTiltX).normalize();
+      _axis.crossVectors(_torsoUp, _targetWorld);
+      const balanceStrength = this.hitZone === 'leg' ? 18 : 34;
+      readVec(torsoBody.angvel(), _wParent);
+      _torque.set(
+        _axis.x * balanceStrength * balanceFade - _wParent.x * 3.8 * balanceFade,
+        -_wParent.y * 1.4 * balanceFade,
+        _axis.z * balanceStrength * balanceFade - _wParent.z * 3.8 * balanceFade,
+      );
+      if (_torque.lengthSq() > 65 * 65) _torque.setLength(65);
       torsoBody.applyTorqueImpulse(
-        {
-          x: _axis.x * balanceStrength * balanceFade * clampedDt,
-          y: 0,
-          z: _axis.z * balanceStrength * balanceFade * clampedDt,
-        },
+        { x: _torque.x * clampedDt, y: _torque.y * clampedDt, z: _torque.z * clampedDt },
         true,
       );
 
-      // Euphoria stumbling legs: drive ball-socket hips via PD torque & bend hinged knees backward!
-      const stride = Math.sin(elapsed * 11 + this.stridePhase) * Math.min(0.9, 0.35 + speed * 0.08);
-      const kneeL = Math.max(0.18, -stride * 0.95 + 0.35);
-      const kneeR = Math.max(0.18, stride * 0.95 + 0.35);
-      applyLimbPitchMuscle(this.parts.leftLeg, stride, 16 * balanceFade, 2.0, clampedDt);
-      applyLimbPitchMuscle(this.parts.rightLeg, -stride, 16 * balanceFade, 2.0, clampedDt);
-      setHingeMotor(this.kneeJointL, kneeL, 12 * balanceFade, 1.5);
-      setHingeMotor(this.kneeJointR, kneeR, 12 * balanceFade, 1.5);
-      applyLimbPitchMuscle(this.parts.leftShin, kneeL, 9 * balanceFade, 1.3, clampedDt, this.parts.leftLeg);
-      applyLimbPitchMuscle(this.parts.rightShin, kneeR, 9 * balanceFade, 1.3, clampedDt, this.parts.rightLeg);
+      // Alternating reactive stumble steps directly into the fall velocity vector!
+      const stepFreq = 7.4 + Math.min(8, speed) * 1.35;
+      const stepWave = Math.sin(elapsed * stepFreq + this.stridePhase);
+      const legStrideAmp = Math.min(1.0, 0.32 + speed * 0.11);
+      const stride = stepWave * legStrideAmp;
+      const kneeL = Math.max(0.14, -stepWave * 0.92 + 0.36);
+      const kneeR = Math.max(0.14, stepWave * 0.92 + 0.36);
+
+      if (speed > 0.65) {
+        _stepFwd.set(linVel.x, 0, linVel.z).normalize();
+        const swingLeft = stepWave > 0;
+        const swingLeg = swingLeft ? this.parts.leftLeg : this.parts.rightLeg;
+        const plantLeg = swingLeft ? this.parts.rightLeg : this.parts.leftLeg;
+        // Swing leading leg out underneath falling center of mass
+        _desiredDir.set(_stepFwd.x * 0.72, -1.0, _stepFwd.z * 0.72).normalize();
+        aimLimbDir(swingLeg, 0, -1, 0, _desiredDir, 22 * balanceFade, 2.2, clampedDt, 46);
+        _desiredDir.set(-_stepFwd.x * 0.32, -1.0, -_stepFwd.z * 0.32).normalize();
+        aimLimbDir(plantLeg, 0, -1, 0, _desiredDir, 15 * balanceFade, 2.0, clampedDt, 40);
+      } else {
+        applyLimbPitchMuscle(this.parts.leftLeg, stride, 18 * balanceFade, 2.0, clampedDt);
+        applyLimbPitchMuscle(this.parts.rightLeg, -stride, 18 * balanceFade, 2.0, clampedDt);
+      }
+
+      // Asymmetric knee buckle if struck in the leg!
+      const buckleL = this.hitZone === 'leg' ? 0.42 : 0;
+      setHingeMotor(this.kneeJointL, Math.min(1.85, kneeL + buckleL), 14 * balanceFade, 1.8);
+      setHingeMotor(this.kneeJointR, kneeR, 14 * balanceFade, 1.8);
+      applyLimbPitchMuscle(this.parts.leftShin, Math.min(1.85, kneeL + buckleL), 10 * balanceFade, 1.4, clampedDt, this.parts.leftLeg);
+      applyLimbPitchMuscle(this.parts.rightShin, kneeR, 10 * balanceFade, 1.4, clampedDt, this.parts.rightLeg);
     } else {
-      // Relaxed bend on ground with tiny breathing writhe
-      const writhe = Math.sin(elapsed * 3.8 + this.stridePhase) * 0.16;
-      applyLimbPitchMuscle(this.parts.leftLeg, -0.24 + writhe, 5.0, 1.4, clampedDt);
-      applyLimbPitchMuscle(this.parts.rightLeg, -0.14 - writhe, 5.0, 1.4, clampedDt);
-      setHingeMotor(this.kneeJointL, 0.42 + writhe * 0.8, 4.2, 1.2);
-      setHingeMotor(this.kneeJointR, 0.32 - writhe * 0.8, 4.2, 1.2);
-      applyLimbPitchMuscle(this.parts.leftShin, 0.42 + writhe * 0.8, 3.6, 1.1, clampedDt, this.parts.leftLeg);
-      applyLimbPitchMuscle(this.parts.rightShin, 0.32 - writhe * 0.8, 3.6, 1.1, clampedDt, this.parts.rightLeg);
+      // Injured ground breathing & subtle asymmetric leg twitches
+      const breath = Math.sin(elapsed * 3.1 + this.painPhase) * 0.14 * tone;
+      const twitch = Math.sin(elapsed * 6.4 + this.stridePhase) * 0.11 * tone * Math.max(0, 1 - this.age * 0.25);
+      applyLimbPitchMuscle(this.parts.leftLeg, -0.26 + breath + twitch, 5.5 * tone, 1.4, clampedDt);
+      applyLimbPitchMuscle(this.parts.rightLeg, -0.14 - breath * 0.7, 5.5 * tone, 1.4, clampedDt);
+      setHingeMotor(this.kneeJointL, 0.48 + twitch, 4.5 * tone, 1.2);
+      setHingeMotor(this.kneeJointR, 0.34 - breath * 0.5, 4.5 * tone, 1.2);
+      applyLimbPitchMuscle(this.parts.leftShin, 0.48 + twitch, 3.8 * tone, 1.1, clampedDt, this.parts.leftLeg);
+      applyLimbPitchMuscle(this.parts.rightShin, 0.34 - breath * 0.5, 3.8 * tone, 1.1, clampedDt, this.parts.rightLeg);
     }
 
-    // Phase B: Hit-zone clutching & protective posture (shoulders + elbows + ball-socket shins!)
-    const headStiff = this.hitZone === 'head' ? 0 : 12;
-    const headPitch = this.hitZone === 'torso' || this.hitZone === 'leg' ? 0.38 : -0.15;
-    applyLimbPitchMuscle(this.parts.head, headPitch, headStiff, 1.8, clampedDt);
-
-    if (this.hitZone === 'torso') {
-      // Curl arms inward over stomach/chest with bent elbows
-      applyLimbPitchMuscle(this.parts.leftArm, -0.68, 15, 1.7, clampedDt);
-      applyLimbPitchMuscle(this.parts.rightArm, -0.68, 15, 1.7, clampedDt);
-      setHingeMotor(this.elbowJointL, -1.45, 10, 1.2);
-      setHingeMotor(this.elbowJointR, -1.45, 10, 1.2);
-      applyLimbPitchMuscle(this.parts.leftForearm, -1.45, 11, 1.3, clampedDt, this.parts.leftArm);
-      applyLimbPitchMuscle(this.parts.rightForearm, -1.45, 11, 1.3, clampedDt, this.parts.rightArm);
-    } else if (this.hitZone === 'arm') {
-      // Left arm reaches across with tight bent elbow, right arm droops hurt
-      applyLimbPitchMuscle(this.parts.leftArm, -0.95, 18, 1.8, clampedDt);
-      applyLimbPitchMuscle(this.parts.rightArm, -0.25, 4, 1.2, clampedDt);
-      setHingeMotor(this.elbowJointL, -1.75, 12, 1.3);
-      setHingeMotor(this.elbowJointR, -0.55, 4, 1.0);
-      applyLimbPitchMuscle(this.parts.leftForearm, -1.75, 12, 1.3, clampedDt, this.parts.leftArm);
-      applyLimbPitchMuscle(this.parts.rightForearm, -0.55, 4, 0.9, clampedDt, this.parts.rightArm);
-    } else if (this.hitZone === 'leg') {
-      // Reach downward toward wounded leg & buckle hinged knees backward
-      applyLimbPitchMuscle(this.parts.leftArm, -0.55, 14, 1.6, clampedDt);
-      applyLimbPitchMuscle(this.parts.rightArm, -0.55, 14, 1.6, clampedDt);
-      setHingeMotor(this.elbowJointL, -0.75, 8, 1.1);
-      setHingeMotor(this.elbowJointR, -0.75, 8, 1.1);
-      applyLimbPitchMuscle(this.parts.leftForearm, -0.75, 8, 1.0, clampedDt, this.parts.leftArm);
-      applyLimbPitchMuscle(this.parts.rightForearm, -0.75, 8, 1.0, clampedDt, this.parts.rightArm);
-      setHingeMotor(this.kneeJointL, 0.85, 9, 1.2);
-      setHingeMotor(this.kneeJointR, 0.85, 9, 1.2);
-      applyLimbPitchMuscle(this.parts.leftShin, 0.85, 8, 1.1, clampedDt, this.parts.leftLeg);
-      applyLimbPitchMuscle(this.parts.rightShin, 0.85, 8, 1.1, clampedDt, this.parts.rightLeg);
-    } else {
-      // Shock fling outward/up on head/blast with bent elbows
-      const shock = Math.max(0, 1 - this.age * 1.4);
-      applyLimbPitchMuscle(this.parts.leftArm, -1.0 * shock, 10 * shock, 1.2, clampedDt);
-      applyLimbPitchMuscle(this.parts.rightArm, -1.0 * shock, 10 * shock, 1.2, clampedDt);
-      setHingeMotor(this.elbowJointL, -0.55, 4 * shock, 0.9);
-      setHingeMotor(this.elbowJointR, -0.55, 4 * shock, 0.9);
-    }
-
-    // Phase C: Euphoria Falling Arm Brace (arms reach toward world ground with slightly bent elbows!)
-    if (isFalling && this.age < 2.2) {
-      _downTarget.set(0, -1, 0);
-      for (const arm of [this.parts.leftArm, this.parts.rightArm]) {
-        readQuat(arm.body.rotation(), _qChild);
-        _limbDir.set(0, -1, 0).applyQuaternion(_qChild);
-        _braceTorque.crossVectors(_limbDir, _downTarget);
-        const braceStrength = 16;
-        arm.body.applyTorqueImpulse(
+    // Phase B: Head Tracking / Whip-Back Recoil & Exact 3D Reach-for-Wound!
+    if (this.hitZone === 'head') {
+      // Brief whip-back recoil away from shot, then loose floppy head with weak hands-to-face reflex
+      if (this.age < 0.2) {
+        this.parts.head.body.applyImpulse(
           {
-            x: _braceTorque.x * braceStrength * clampedDt,
-            y: _braceTorque.y * braceStrength * clampedDt,
-            z: _braceTorque.z * braceStrength * clampedDt,
+            x: this.impactDir.x * 1.4 * clampedDt * 60,
+            y: 0.35 * clampedDt * 60,
+            z: this.impactDir.z * 1.4 * clampedDt * 60,
           },
           true,
         );
       }
-      applyLimbPitchMuscle(this.parts.leftForearm, -0.65, 8, 1.0, clampedDt, this.parts.leftArm);
-      applyLimbPitchMuscle(this.parts.rightForearm, -0.65, 8, 1.0, clampedDt, this.parts.rightArm);
+    } else if (tone > 0.2) {
+      // Conscious self-preservation: keep eyes near horizon & tuck chin away from floor when falling
+      if (isFalling && heightAboveGround < 1.35) {
+        aimLimbDir(this.parts.head, 0, 1, 0, _upWorld, 16 * tone, 2.2, clampedDt, 34);
+      } else {
+        const headPitch = this.hitZone === 'torso' || this.hitZone === 'leg' ? 0.38 : -0.12;
+        applyLimbPitchMuscle(this.parts.head, headPitch, 13 * tone, 2.0, clampedDt);
+      }
+    }
+
+    // Exact 3D world-space arm reach helper toward a wound position on the body!
+    const reachArmToPoint = (
+      arm: RagdollPart,
+      forearm: RagdollPart,
+      elbow: RAPIER.RevoluteImpulseJoint,
+      target: THREE.Vector3,
+      strength: number,
+      elbowBend: number,
+    ) => {
+      const at = arm.body.translation();
+      _limbPos.set(at.x, at.y, at.z);
+      _desiredDir.subVectors(target, _limbPos);
+      aimLimbDir(arm, 0, -1, 0, _desiredDir, strength, 1.9, clampedDt, 46);
+      setHingeMotor(elbow, elbowBend, strength * 0.72, 1.3);
+      const ft = forearm.body.translation();
+      _limbPos.set(ft.x, ft.y, ft.z);
+      _desiredDir.subVectors(target, _limbPos);
+      aimLimbDir(forearm, 0, -1, 0, _desiredDir, strength * 0.85, 1.5, clampedDt, 38);
+    };
+
+    if (this.hitZone === 'torso') {
+      // Abdominal crunch + BOTH hands genuinely cross inward to clutch wounded stomach/chest!
+      _woundPos.set(torsoPos.x, torsoPos.y - 0.04, torsoPos.z);
+      reachArmToPoint(this.parts.leftArm, this.parts.leftForearm, this.elbowJointL, _woundPos, 24 * tone, -1.55);
+      reachArmToPoint(this.parts.rightArm, this.parts.rightForearm, this.elbowJointR, _woundPos, 24 * tone, -1.55);
+      if (this.age < 0.75) {
+        torsoBody.applyTorqueImpulse(
+          {
+            x: _torsoRight.x * 16 * tone * clampedDt,
+            y: 0,
+            z: _torsoRight.z * 16 * tone * clampedDt,
+          },
+          true,
+        );
+      }
+    } else if (this.hitZone === 'arm') {
+      // Healthy left hand reaches across chest directly to clutch wounded right shoulder/arm!
+      const rt = this.parts.rightArm.body.translation();
+      _woundPos.set(rt.x, rt.y + 0.06, rt.z);
+      reachArmToPoint(this.parts.leftArm, this.parts.leftForearm, this.elbowJointL, _woundPos, 26 * tone, -1.72);
+      applyLimbPitchMuscle(this.parts.rightArm, -0.22, 4.5 * tone, 1.2, clampedDt);
+      setHingeMotor(this.elbowJointR, -0.58, 4.2 * tone, 1.0);
+    } else if (this.hitZone === 'leg') {
+      // Both hands dive down toward wounded thigh while knees buckle!
+      const lt = this.parts.leftLeg.body.translation();
+      _woundPos.set(lt.x, lt.y + 0.04, lt.z);
+      reachArmToPoint(this.parts.leftArm, this.parts.leftForearm, this.elbowJointL, _woundPos, 22 * tone, -0.82);
+      reachArmToPoint(this.parts.rightArm, this.parts.rightForearm, this.elbowJointR, _woundPos, 18 * tone, -0.92);
+      setHingeMotor(this.kneeJointL, 1.05, 11 * tone, 1.4);
+      setHingeMotor(this.kneeJointR, 0.75, 9 * tone, 1.3);
+    } else if (this.hitZone === 'head') {
+      // Brief instinctive hands-to-face cover before going limp as tone drains
+      const ht = this.parts.head.body.translation();
+      _woundPos.set(ht.x, ht.y, ht.z);
+      reachArmToPoint(this.parts.leftArm, this.parts.leftForearm, this.elbowJointL, _woundPos, 18 * tone, -1.8);
+      reachArmToPoint(this.parts.rightArm, this.parts.rightForearm, this.elbowJointR, _woundPos, 18 * tone, -1.8);
+    } else {
+      // Blast: mid-air shock curl & flail
+      const shock = Math.max(0, 1 - this.age * 1.1) * tone;
+      applyLimbPitchMuscle(this.parts.leftArm, -1.15 * shock, 13 * shock, 1.3, clampedDt);
+      applyLimbPitchMuscle(this.parts.rightArm, -1.15 * shock, 13 * shock, 1.3, clampedDt);
+      setHingeMotor(this.elbowJointL, -0.9 * shock, 7 * shock, 1.0);
+      setHingeMotor(this.elbowJointR, -0.9 * shock, 7 * shock, 1.0);
+    }
+
+    // Phase C: Ground-Aware Euphoria Fall Catch (arms extend toward ground ahead of momentum!)
+    if (isFalling && this.age < 2.6 && tone > 0.25 && this.hitZone !== 'head') {
+      const catchWeight = THREE.MathUtils.clamp((1.95 - heightAboveGround) / 1.4, 0.35, 1.0) * tone;
+      _downTarget
+        .set(
+          THREE.MathUtils.clamp(linVel.x * 0.14, -0.85, 0.85),
+          -1.0,
+          THREE.MathUtils.clamp(linVel.z * 0.14, -0.85, 0.85),
+        )
+        .normalize();
+      for (const [arm, forearm, elbow] of [
+        [this.parts.leftArm, this.parts.leftForearm, this.elbowJointL],
+        [this.parts.rightArm, this.parts.rightForearm, this.elbowJointR],
+      ] as [RagdollPart, RagdollPart, RAPIER.RevoluteImpulseJoint][]) {
+        aimLimbDir(arm, 0, -1, 0, _downTarget, 22 * catchWeight, 2.0, clampedDt, 46);
+        setHingeMotor(elbow, -0.62, 9 * catchWeight, 1.2);
+        aimLimbDir(forearm, 0, -1, 0, _downTarget, 14 * catchWeight, 1.5, clampedDt, 36);
+      }
     }
   }
 

@@ -27,8 +27,17 @@ export interface HumanoidRig {
   leftKneePivot: THREE.Group;
   rightKneePivot: THREE.Group;
   revolver: THREE.Group;
+  deagle: THREE.Group;
   shotgun: THREE.Group;
   repeater: THREE.Group;
+  revolverSlide: THREE.Object3D;
+  revolverMag: THREE.Object3D;
+  deagleSlide: THREE.Object3D;
+  deagleMag: THREE.Object3D;
+  shotgunPump: THREE.Object3D;
+  repeaterBolt: THREE.Object3D;
+  repeaterMag: THREE.Object3D;
+  muzzleFlash: THREE.Group;
   voxelSet: NpcVoxelSet | null;
   hitMeshes: THREE.Object3D[];
   contactShadow: THREE.Mesh;
@@ -157,15 +166,32 @@ export function buildRevolverGroup(): THREE.Group {
   grip.rotation.x = -0.24;
   g.add(grip);
 
+  // Removable 15-round 9mm magazine inside grip
+  const mag = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.115, 0.048), slideMat);
+  mag.position.set(0, -0.062, -0.016);
+  mag.rotation.x = -0.24;
+  mag.userData.baseY = -0.062;
+  g.add(mag);
+
   // Lower polymer dust cover & tactical rail pointing forward (+Z)
   const frame = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.036, 0.21), polymerMat);
   frame.position.set(0, 0.004, 0.07);
   g.add(frame);
 
-  // Boxy Glock steel slide extending forward (+Z)
+  // Reciprocating steel Glock slide + rear serrations + front fiber sight
+  const slideGroup = new THREE.Group();
+  slideGroup.position.set(0, 0.038, 0.075);
+  slideGroup.userData.baseZ = 0.075;
   const slide = new THREE.Mesh(new THREE.BoxGeometry(0.046, 0.046, 0.24), slideMat);
-  slide.position.set(0, 0.038, 0.075);
-  g.add(slide);
+  slideGroup.add(slide);
+
+  const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.014, 0.016), sightMat);
+  frontSight.position.set(0, 0.028, 0.105);
+  slideGroup.add(frontSight);
+  const rearSight = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.013, 0.016), sightMat);
+  rearSight.position.set(0, 0.028, -0.095);
+  slideGroup.add(rearSight);
+  g.add(slideGroup);
 
   // Trigger guard
   const guard = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.03, 0.068), polymerMat);
@@ -180,11 +206,92 @@ export function buildRevolverGroup(): THREE.Group {
   muzzle.position.set(0, 0.038, 0.205);
   g.add(muzzle);
 
-  // Glowing front fiber sight (+Y)
-  const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.014, 0.016), sightMat);
-  frontSight.position.set(0, 0.066, 0.18);
+  g.userData.slideMesh = slideGroup;
+  g.userData.magMesh = mag;
+  return g;
+}
+
+/** Desert Eagle .50 AE Chrome Semi-Auto Hand Cannon (barrel +Z, sights +Y, grip -Y) */
+export function buildDeagleGroup(): THREE.Group {
+  const g = new THREE.Group();
+  const chromeMat = new THREE.MeshStandardMaterial({
+    color: 0xd0d7e2,
+    metalness: 0.92,
+    roughness: 0.18,
+  });
+  const darkMat = new THREE.MeshStandardMaterial({
+    color: 0x16191e,
+    roughness: 0.78,
+    metalness: 0.15,
+  });
+  const goldMat = new THREE.MeshStandardMaterial({
+    color: 0xd9a441,
+    metalness: 0.88,
+    roughness: 0.24,
+  });
+  const sightMat = new THREE.MeshStandardMaterial({
+    color: 0x22c55e,
+    emissive: 0x16a34a,
+    emissiveIntensity: 0.9,
+  });
+
+  // Heavy angled grip
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.135, 0.074), darkMat);
+  grip.position.set(0, -0.062, -0.022);
+  grip.rotation.x = -0.26;
+  g.add(grip);
+
+  // Removable .50 AE magazine
+  const mag = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.125, 0.056), goldMat);
+  mag.position.set(0, -0.068, -0.022);
+  mag.rotation.x = -0.26;
+  mag.userData.baseY = -0.068;
+  g.add(mag);
+
+  // Frame + heavy picatinny rail
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.04, 0.27), chromeMat);
+  frame.position.set(0, 0.005, 0.095);
+  g.add(frame);
+
+  // Iconic massive fixed triangular barrel + vented rib
+  const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.058, 0.28), chromeMat);
+  barrel.position.set(0, 0.046, 0.135);
+  g.add(barrel);
+
+  // Muzzle bore ring
+  const muzzle = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.017, 0.017, 0.026, 10).rotateX(Math.PI / 2),
+    darkMat,
+  );
+  muzzle.position.set(0, 0.046, 0.28);
+  g.add(muzzle);
+
+  // Heavy reciprocating rear slide
+  const slideGroup = new THREE.Group();
+  slideGroup.position.set(0, 0.046, 0.005);
+  slideGroup.userData.baseZ = 0.005;
+  const slideBody = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.06, 0.165), chromeMat);
+  slideGroup.add(slideBody);
+  const accentStrip = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.012, 0.14), goldMat);
+  accentStrip.position.set(0, -0.008, 0);
+  slideGroup.add(accentStrip);
+  const rearSight = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.016, 0.018), sightMat);
+  rearSight.position.set(0, 0.036, -0.06);
+  slideGroup.add(rearSight);
+  g.add(slideGroup);
+
+  // Front fiber optic sight
+  const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.018, 0.02), sightMat);
+  frontSight.position.set(0, 0.082, 0.245);
   g.add(frontSight);
 
+  // Trigger guard
+  const guard = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.032, 0.075), darkMat);
+  guard.position.set(0, -0.028, 0.058);
+  g.add(guard);
+
+  g.userData.slideMesh = slideGroup;
+  g.userData.magMesh = mag;
   return g;
 }
 
@@ -231,6 +338,7 @@ export function buildShotgunGroup(): THREE.Group {
   // Ribbed polymer pump slide
   const pump = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.058, 0.21), polymerMat);
   pump.position.set(0, -0.008, 0.32);
+  pump.userData.baseZ = 0.32;
   g.add(pump);
 
   // High-vis ghost-ring front bead sight (+Y)
@@ -238,6 +346,7 @@ export function buildShotgunGroup(): THREE.Group {
   sight.position.set(0, 0.072, 0.68);
   g.add(sight);
 
+  g.userData.pumpMesh = pump;
   return g;
 }
 
@@ -274,7 +383,18 @@ export function buildRepeaterGroup(): THREE.Group {
   const mag = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.155, 0.072), tanMat);
   mag.position.set(0, -0.085, 0.11);
   mag.rotation.x = 0.22;
+  mag.userData.baseY = -0.085;
   g.add(mag);
+
+  // Reciprocating bolt / charging handle assembly
+  const boltGroup = new THREE.Group();
+  boltGroup.position.set(0.03, 0.032, 0.05);
+  boltGroup.userData.baseZ = 0.05;
+  const boltCarrier = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.024, 0.08), metalMat);
+  const chargeHandle = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.014, 0.018), polyMat);
+  chargeHandle.position.set(-0.028, 0.032, -0.105);
+  boltGroup.add(boltCarrier, chargeHandle);
+  g.add(boltGroup);
 
   // Quad-rail tactical handguard (+Z)
   const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.068, 0.30), tanMat);
@@ -306,6 +426,39 @@ export function buildRepeaterGroup(): THREE.Group {
   opticLens.position.set(0, 0.085, 0.104);
   g.add(opticBody, opticLens);
 
+  g.userData.boltMesh = boltGroup;
+  g.userData.magMesh = mag;
+  return g;
+}
+
+function buildMuzzleFlashGroup(): THREE.Group {
+  const g = new THREE.Group();
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: 0xfff8d6,
+    transparent: true,
+    opacity: 0.95,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const flameMat = new THREE.MeshBasicMaterial({
+    color: 0xff9b26,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const spike1 = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.09), flameMat);
+  const spike2 = spike1.clone();
+  spike2.rotation.z = Math.PI / 2;
+  const spike3 = spike1.clone();
+  spike3.rotation.z = Math.PI / 4;
+  const spike4 = spike1.clone();
+  spike4.rotation.z = -Math.PI / 4;
+  const cone = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.24, 6).rotateX(Math.PI / 2), coreMat);
+  cone.position.z = 0.1;
+  g.add(spike1, spike2, spike3, spike4, cone);
+  g.visible = false;
   return g;
 }
 
@@ -539,14 +692,21 @@ export function buildHumanoidRig(
     rightElbowPivot.add(rElbowCap, rHand);
   }
 
-  // Revolver held in right hand (moves with right elbow!)
+  // Glock 19 Semi-Auto held in right hand (moves with right elbow!)
   const revolver = buildRevolverGroup();
   revolver.position.set(0, -0.28, 0.08);
   revolver.rotation.x = Math.PI / 2;
   revolver.visible = isPlayer || profile.armed;
   rightElbowPivot.add(revolver);
 
-  // Player-swappable long guns (Coach Shotgun & Winchester Repeater)
+  // Desert Eagle .50 Semi-Auto Hand Cannon
+  const deagle = buildDeagleGroup();
+  deagle.position.set(0, -0.28, 0.09);
+  deagle.rotation.x = Math.PI / 2;
+  deagle.visible = false;
+  rightElbowPivot.add(deagle);
+
+  // M870 Tactical Pump Shotgun & M4A1 Semi-Auto Carbine
   const shotgun = buildShotgunGroup();
   shotgun.position.set(0, -0.28, 0.14);
   shotgun.rotation.x = Math.PI / 2;
@@ -558,6 +718,12 @@ export function buildHumanoidRig(
   repeater.rotation.x = Math.PI / 2;
   repeater.visible = false;
   rightElbowPivot.add(repeater);
+
+  // Starburst 3D muzzle flash attached to rightElbowPivot (positioned dynamically at active barrel tip)
+  const muzzleFlash = buildMuzzleFlashGroup();
+  muzzleFlash.position.set(0, -0.49, 0.12);
+  muzzleFlash.rotation.x = Math.PI / 2;
+  rightElbowPivot.add(muzzleFlash);
 
   // Legs (thigh -> knee pivot -> shin + boot)
   const leftLegPivot = new THREE.Group();
@@ -657,8 +823,17 @@ export function buildHumanoidRig(
     leftKneePivot,
     rightKneePivot,
     revolver,
+    deagle,
     shotgun,
     repeater,
+    revolverSlide: revolver.userData.slideMesh as THREE.Object3D,
+    revolverMag: revolver.userData.magMesh as THREE.Object3D,
+    deagleSlide: deagle.userData.slideMesh as THREE.Object3D,
+    deagleMag: deagle.userData.magMesh as THREE.Object3D,
+    shotgunPump: shotgun.userData.pumpMesh as THREE.Object3D,
+    repeaterBolt: repeater.userData.boltMesh as THREE.Object3D,
+    repeaterMag: repeater.userData.magMesh as THREE.Object3D,
+    muzzleFlash,
     voxelSet,
     hitMeshes,
     contactShadow,

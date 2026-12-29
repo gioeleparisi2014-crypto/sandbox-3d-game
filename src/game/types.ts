@@ -34,7 +34,7 @@ export type InteractionAction =
 
 export type TimeOfDayPreset = 'noon' | 'sunset' | 'night';
 
-export type ActiveWeapon = 'revolver' | 'shotgun' | 'repeater' | 'lasso' | 'fists';
+export type ActiveWeapon = 'revolver' | 'deagle' | 'shotgun' | 'repeater' | 'lasso' | 'fists';
 
 export type HatStyle = 'cap' | 'beanie' | 'helmet' | 'fedora' | 'none';
 

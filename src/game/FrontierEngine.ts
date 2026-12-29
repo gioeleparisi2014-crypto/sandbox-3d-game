@@ -16,6 +16,7 @@ import { createFrontierTextures, type FrontierTextures } from './textures';
 import { FrontierAudio } from './audio';
 import { ArticulatedRagdoll } from './RagdollSystem';
 import type { VoxelBodyPart, VoxelLayer, NpcVoxelSet } from './VoxelGore';
+import { Box3DBloodSystem, pickBlueBloodColor } from './Box3DBloodSystem';
 import {
   buildHumanoidRig,
   buildHorseRig,
@@ -144,6 +145,8 @@ interface NpcEntity {
   impactAccum: number;
   impactCooldown: number;
   swearCooldown: number;
+  attackedPlayer: boolean;
+  aggroTimer: number;
 }
 
 interface VoxelGoreItem {
@@ -174,6 +177,20 @@ const _camTarget = new THREE.Vector3();
 const _desiredCamPos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+interface ShellCasingItem {
+  active: boolean;
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  rotVel: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  bounces: number;
+  isMag: boolean;
+  isShell: boolean;
+}
+
+type FirearmWeapon = 'revolver' | 'deagle' | 'shotgun' | 'repeater';
 
 const APPEARANCE_STORAGE_KEY = 'red_mesa_player_appearance_v1';
 
@@ -242,19 +259,42 @@ export class FrontierEngine {
   private deadEyeActive = false;
   private ammo = 15;
   private maxAmmo = 15;
-  private weaponAmmo: Record<'revolver' | 'shotgun' | 'repeater', number> = {
+  private weaponAmmo: Record<FirearmWeapon, number> = {
     revolver: 15,
+    deagle: 7,
     shotgun: 6,
     repeater: 30,
   };
-  private readonly weaponMaxAmmo: Record<'revolver' | 'shotgun' | 'repeater', number> = {
+  private readonly weaponMaxAmmo: Record<FirearmWeapon, number> = {
     revolver: 15,
+    deagle: 7,
     shotgun: 6,
     repeater: 30,
   };
   private reloading = false;
   private reloadTimer = 0;
+  private reloadDuration = 1.0;
+  private reloadMagDropped = false;
+  private reloadRackPlayed = false;
   private fireCooldown = 0;
+  // Cinema-grade procedural weapon & character animation state
+  private recoilKick = 0;
+  private recoilVel = 0;
+  private recoilPitch = 0;
+  private recoilYaw = 0;
+  private camRecoilPitch = 0;
+  private camRecoilYaw = 0;
+  private fovPunch = 0;
+  private slideKick = 0;
+  private pumpAnimTimer = 0;
+  private pumpShellEjected = false;
+  private drawProgress = 1;
+  private flinchTimer = 0;
+  private gunSmokeTimer = 0;
+  private aimBlend = 0;
+  private smoothMoveSpeed = 0;
+  private moveLeanX = 0;
+  private moveLeanZ = 0;
   private money = 45;
   private honor = 15;
   private wantedLevel = 0;
@@ -268,6 +308,7 @@ export class FrontierEngine {
   private playerDead = false;
   private playerRespawnTimer = 0;
   private deathFade = 0;
+  private underAttackTimer = 0;
   private deathOrbitAngle = 0;
   private customizeOpen = false;
   private playerAppearance: PlayerAppearance = loadPlayerAppearance();
@@ -286,6 +327,8 @@ export class FrontierEngine {
   private particlePool: ParticleItem[] = [];
   private voxelPool: VoxelGoreItem[] = [];
   private splatterPool: GroundSplatterItem[] = [];
+  private casingPool: ShellCasingItem[] = [];
+  private bloodSystem!: Box3DBloodSystem;
   private tracers: TracerLine[] = [];
   private windmillBlades: THREE.Group | null = null;
   private campfireFlames: THREE.Mesh[] = [];
@@ -570,7 +613,7 @@ export class FrontierEngine {
     // Pre-allocated pooled voxel gore cubes (per-slot reusable material so exact carved voxel colors render with zero GC!)
     this.voxelGeo = new THREE.BoxGeometry(1, 1, 1);
     for (let i = 0; i < 120; i++) {
-      const mat = new THREE.MeshStandardMaterial({ color: 0xb81616, roughness: 0.65 });
+      const mat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.22, metalness: 0.12 });
       const mesh = new THREE.Mesh(this.voxelGeo, mat);
       mesh.visible = false;
       this.scene.add(mesh);
@@ -587,9 +630,9 @@ export class FrontierEngine {
       });
     }
 
-    // Pre-allocated pooled flat voxel blood splatter tiles on the ground
+    // Pre-allocated pooled flat glossy blue voxel blood splatter tiles on the ground
     this.splatterGeo = new THREE.BoxGeometry(1, 0.025, 1);
-    this.splatterMat = new THREE.MeshStandardMaterial({ color: 0x700c0c, roughness: 0.55 });
+    this.splatterMat = new THREE.MeshStandardMaterial({ color: 0x0b52b8, roughness: 0.22, metalness: 0.14 });
     for (let i = 0; i < 42; i++) {
       const mesh = new THREE.Mesh(this.splatterGeo, this.splatterMat);
       mesh.visible = false;
@@ -597,8 +640,33 @@ export class FrontierEngine {
       this.splatterPool.push({ active: false, mesh, life: 0 });
     }
 
-    // Initialize Rapier3D WASM
-    await RAPIER.init();
+    // Pre-allocated pooled spinning 3D brass casings, shotgun hulls, and dropped magazines
+    const casingGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.042, 6);
+    for (let i = 0; i < 64; i++) {
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xd9a841,
+        metalness: 0.9,
+        roughness: 0.25,
+      });
+      const mesh = new THREE.Mesh(casingGeo, mat);
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.casingPool.push({
+        active: false,
+        mesh,
+        vel: new THREE.Vector3(),
+        rotVel: new THREE.Vector3(),
+        life: 0,
+        maxLife: 4.0,
+        bounces: 0,
+        isMag: false,
+        isShell: false,
+      });
+    }
+
+    // Initialize Rapier3D WASM + real Box3D.wasm for sticky/dripping blue voxel blood!
+    this.bloodSystem = new Box3DBloodSystem(this.scene);
+    await Promise.all([RAPIER.init(), this.bloodSystem.init()]);
     this.rapierWorld = new RAPIER.World({ x: 0, y: -19.62, z: 0 });
 
     // Build terrain, town, props, player, horse, NPCs
@@ -721,6 +789,10 @@ export class FrontierEngine {
     );
     const col = RAPIER.ColliderDesc.cuboid(hx, hy, hz).setFriction(0.7);
     this.rapierWorld.createCollider(col, body);
+    // Mirror tall walls, buildings, skyscrapers & jersey barriers into Box3D.wasm so blue voxel blood sticks & drips down them!
+    if (this.bloodSystem && hy >= 0.45 && Math.max(hx, hz) >= 0.65) {
+      this.bloodSystem.registerWall({ cx, cz, hx, hz, topY: cy + hy });
+    }
   }
 
   private buildTownAndLandmarks() {
@@ -1065,6 +1137,7 @@ export class FrontierEngine {
     this.playerRig.root.rotation.copy(prevRot);
     this.playerRig.root.visible = prevVis;
     this.playerRig.revolver.visible = this.activeWeapon === 'revolver';
+    this.playerRig.deagle.visible = this.activeWeapon === 'deagle';
     this.playerRig.shotgun.visible = this.activeWeapon === 'shotgun';
     this.playerRig.repeater.visible = this.activeWeapon === 'repeater';
     this.scene.add(this.playerRig.root);
@@ -1373,6 +1446,8 @@ export class FrontierEngine {
         impactAccum: 0,
         impactCooldown: 0,
         swearCooldown: 4 + Math.random() * 14,
+        attackedPlayer: false,
+        aggroTimer: 0,
       };
 
       this.npcs.push(npc);
@@ -1447,18 +1522,26 @@ export class FrontierEngine {
   }
 
   public setWeapon(w: ActiveWeapon) {
+    if (this.activeWeapon === w) return;
     this.activeWeapon = w;
     this.reloading = false;
+    this.reloadTimer = 0;
+    this.pumpAnimTimer = 0;
+    this.slideKick = 0;
+    this.drawProgress = 0;
     if (w !== 'lasso') {
       this.releaseLasso();
     }
-    if (w === 'revolver' || w === 'shotgun' || w === 'repeater') {
+    if (w === 'revolver' || w === 'deagle' || w === 'shotgun' || w === 'repeater') {
       this.ammo = this.weaponAmmo[w];
       this.maxAmmo = this.weaponMaxAmmo[w];
+      this.audio.playSlideRack();
     }
     this.playerRig.revolver.visible = w === 'revolver';
+    this.playerRig.deagle.visible = w === 'deagle';
     this.playerRig.shotgun.visible = w === 'shotgun';
     this.playerRig.repeater.visible = w === 'repeater';
+    this.playerRig.muzzleFlash.visible = false;
     this.emitHud('');
   }
 
@@ -1526,9 +1609,15 @@ export class FrontierEngine {
     this.deadEye = 100;
     this.deadEyeActive = false;
     this.weaponAmmo.revolver = this.weaponMaxAmmo.revolver;
+    this.weaponAmmo.deagle = this.weaponMaxAmmo.deagle;
     this.weaponAmmo.shotgun = this.weaponMaxAmmo.shotgun;
     this.weaponAmmo.repeater = this.weaponMaxAmmo.repeater;
-    if (this.activeWeapon === 'revolver' || this.activeWeapon === 'shotgun' || this.activeWeapon === 'repeater') {
+    if (
+      this.activeWeapon === 'revolver' ||
+      this.activeWeapon === 'deagle' ||
+      this.activeWeapon === 'shotgun' ||
+      this.activeWeapon === 'repeater'
+    ) {
       this.ammo = this.weaponAmmo[this.activeWeapon];
       this.maxAmmo = this.weaponMaxAmmo[this.activeWeapon];
     }
@@ -1541,6 +1630,11 @@ export class FrontierEngine {
       s.active = false;
       s.mesh.visible = false;
     }
+    for (const c of this.casingPool) {
+      c.active = false;
+      c.mesh.visible = false;
+    }
+    this.bloodSystem?.clear();
     this.wantedLevel = 0;
     this.bounty = 0;
     this.honor = 15;
@@ -1559,6 +1653,7 @@ export class FrontierEngine {
     this.releaseLasso();
     this.witnessNpc = null;
     this.witnessProgress = 0;
+    this.underAttackTimer = 0;
 
     this.playerBody.setTranslation({ x: 0, y: groundHeightAt(0, 18) + 1.1, z: 18 }, true);
     this.playerBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
@@ -1618,6 +1713,8 @@ export class FrontierEngine {
       npc.hasPrevVel = false;
       npc.impactAccum = 0;
       npc.impactCooldown = 0;
+      npc.attackedPlayer = false;
+      npc.aggroTimer = 0;
       if (npc.rig.voxelSet) {
         for (const vp of npc.rig.voxelSet.all) vp.reset();
       }
@@ -1721,6 +1818,7 @@ export class FrontierEngine {
         this.speak(npc, pickLine('fight'), 'hostile');
         npc.state = 'fight';
         npc.stateTimer = 14;
+        this.markAggressor(npc);
       }
     } else {
       this.speak(npc, pickLine('antagonize_timid'), 'panic');
@@ -1742,25 +1840,51 @@ export class FrontierEngine {
     const nx = dx / len;
     const nz = dz / len;
 
+    // Check if the player punched straight at the target's face/head -> instant lethal face blow!
+    let faceHit = false;
+    const camDir = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
+    this.raycaster.set(this.camera.position, camDir);
+    const punchHits = this.raycaster.intersectObjects(npc.rig.hitMeshes, false);
+    if (punchHits.length > 0 && punchHits[0].distance < 5.5) {
+      const zone = punchHits[0].object.userData?.zone as HitZone | undefined;
+      if (zone === 'head') {
+        faceHit = true;
+        this.carveNpcVoxel(npc, 'head', punchHits[0].point, camDir, 0.13, true, 8, 'head');
+        this.spawnGroundSplatter(nt.x, nt.z, 0.55);
+      }
+    }
+
     // Real Rapier3D dynamic ragdoll launch!
-    this.enterRagdoll(npc, nx * 580, 290, nz * 580, 3.6);
-    npc.health -= 12;
+    this.enterRagdoll(
+      npc,
+      nx * (faceHit ? 720 : 580),
+      faceHit ? 340 : 290,
+      nz * (faceHit ? 720 : 580),
+      faceHit ? 4.8 : 3.6,
+      faceHit ? 'head' : 'torso',
+      { x: nx, y: 0, z: nz },
+    );
+    npc.health = faceHit ? 0 : npc.health - 12;
     npc.disposition = Math.max(-100, npc.disposition - 45);
     this.spawnDustBurst(nt.x, nt.y, nt.z, 9);
 
-    if (Math.random() < 0.65 && npc.hasHat) {
+    if (Math.random() < (faceHit ? 0.95 : 0.65) && npc.hasHat) {
       this.popNpcHat(npc, nx * 3.5, 4.8, nz * 3.5);
-      this.speak(npc, pickLine('hat_knocked'), 'hostile', 3.4);
-    } else {
+      if (!faceHit) this.speak(npc, pickLine('hat_knocked'), 'hostile', 3.4);
+    } else if (!faceHit) {
       this.speak(npc, pickLine('shove'), 'hostile', 3.2);
     }
 
-    this.adjustHonor(-5, 'Reputation Down · Assault');
-    this.audio.playScream('pain', 0.48);
-    this.alertNearbyNpcs(nt.x, nt.z, 'assault', npc);
+    this.audio.playScream(faceHit ? 'horror' : 'pain', faceHit ? 0.62 : 0.48);
+    if (this.isSelfDefenseAgainst(npc)) {
+      this.pushNotif(faceHit ? 'Self-defense · Face Blow KO' : 'Self-defense · No crime', 'clear');
+    } else {
+      this.adjustHonor(-5, 'Reputation Down · Assault');
+      this.alertNearbyNpcs(nt.x, nt.z, 'assault', npc);
+    }
 
-    if (npc.health <= 0) {
-      this.killNpc(npc);
+    if (npc.health <= 0 && npc.state !== 'dead') {
+      this.killNpc(npc, faceHit, { x: nx, y: 0, z: nz });
     }
   }
 
@@ -1806,9 +1930,13 @@ export class FrontierEngine {
     this.activateNpcRagdoll(npc);
     npc.ragdollTimer = 1.6;
     this.speak(npc, pickLine('lasso'), 'panic', 3.5);
-    this.adjustHonor(-6, 'Reputation Down · Grappled Citizen');
-    const t = npc.body.translation();
-    this.alertNearbyNpcs(t.x, t.z, 'assault', npc);
+    if (this.isSelfDefenseAgainst(npc)) {
+      this.pushNotif('Self-defense · Attacker restrained', 'clear');
+    } else {
+      this.adjustHonor(-6, 'Reputation Down · Grappled Citizen');
+      const t = npc.body.translation();
+      this.alertNearbyNpcs(t.x, t.z, 'assault', npc);
+    }
   }
 
   private releaseLasso() {
@@ -1865,9 +1993,52 @@ export class FrontierEngine {
     this.emitHud('');
   }
 
-  private activateNpcRagdoll(npc: NpcEntity, zone: HitZone | 'blast' = 'torso') {
+  private markAggressor(npc: NpcEntity) {
+    if (
+      (npc.profile.role === 'sheriff' || npc.profile.role === 'deputy') &&
+      this.wantedLevel > 0
+    ) {
+      return;
+    }
+    npc.attackedPlayer = true;
+    npc.aggroTimer = 28;
+    this.underAttackTimer = Math.max(this.underAttackTimer, 14);
+  }
+
+  private isSelfDefenseAgainst(npc?: NpcEntity | null): boolean {
+    if (npc) {
+      if (npc.profile.role === 'outlaw') return true;
+      if (npc.attackedPlayer && npc.aggroTimer > 0) return true;
+      if (
+        (npc.state === 'fight' ||
+          (npc.state === 'shoot' &&
+            npc.profile.role !== 'sheriff' &&
+            npc.profile.role !== 'deputy')) &&
+        this.wantedLevel === 0
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (this.underAttackTimer > 0) return true;
+    const p = this.getPlayerPos();
+    for (const n of this.npcs) {
+      if (n.state === 'dead' || n.state === 'flee' || n.state === 'surrender') continue;
+      const nt = n.body.translation();
+      if (Math.hypot(nt.x - p.x, nt.z - p.z) > 32) continue;
+      if (n.attackedPlayer && n.aggroTimer > 0) return true;
+      if (n.profile.role === 'outlaw' && (n.state === 'fight' || n.state === 'shoot')) return true;
+    }
+    return false;
+  }
+
+  private activateNpcRagdoll(
+    npc: NpcEntity,
+    zone: HitZone | 'blast' = 'torso',
+    impactDir?: { x: number; y: number; z: number },
+  ) {
     if (npc.ragdoll) {
-      npc.ragdoll.setHitZone(zone);
+      npc.ragdoll.setHitZone(zone, impactDir);
       npc.hasPrevVel = false;
       npc.impactAccum = 0;
       npc.impactCooldown = Math.max(npc.impactCooldown, 0.08);
@@ -1889,6 +2060,7 @@ export class FrontierEngine {
         z: v.z * 0.35,
       },
       zone,
+      impactDir,
     );
     return npc.ragdoll;
   }
@@ -1900,12 +2072,14 @@ export class FrontierEngine {
     impZ: number,
     duration = 3.2,
     zone: HitZone | 'blast' = 'torso',
+    impactDir?: { x: number; y: number; z: number },
   ) {
     if (npc.state === 'dead') return;
     npc.prevState = npc.state;
     npc.state = 'ragdoll';
     npc.ragdollTimer = duration;
-    const rd = this.activateNpcRagdoll(npc, zone);
+    const dir = impactDir ?? { x: impX, y: impY, z: impZ };
+    const rd = this.activateNpcRagdoll(npc, zone, dir);
     rd.applyImpulseToZone(zone, impX, impY, impZ);
   }
 
@@ -1954,10 +2128,15 @@ export class FrontierEngine {
     this.props.push({ mesh: gun, body, kind: 'gun', life: 26 });
   }
 
-  private killNpc(npc: NpcEntity) {
+  private killNpc(
+    npc: NpcEntity,
+    isFaceShot = false,
+    impactDir?: { x: number; y: number; z: number },
+  ) {
+    if (npc.state === 'dead') return;
     npc.state = 'dead';
     npc.health = 0;
-    this.activateNpcRagdoll(npc);
+    this.activateNpcRagdoll(npc, isFaceShot ? 'head' : 'torso', impactDir);
     if (this.lassoTarget === npc) this.releaseLasso();
     if (this.witnessNpc === npc) {
       this.witnessNpc = null;
@@ -1967,11 +2146,13 @@ export class FrontierEngine {
     this.speak(npc, pickLine('dead'), 'panic', 0.8);
     if (npc.profile.role === 'outlaw') {
       this.money += 18;
-      this.adjustHonor(10, 'Reputation Up · Hostile Eliminated (+$18)');
+      this.adjustHonor(10, isFaceShot ? 'Face Shot · Hostile Down (+$18)' : 'Reputation Up · Hostile Eliminated (+$18)');
+    } else if (this.isSelfDefenseAgainst(npc)) {
+      this.adjustHonor(6, isFaceShot ? 'Self-defense · Face Shot Kill' : 'Self-defense · Attacker Down');
     } else {
-      this.adjustHonor(-18, 'Reputation Down · Murder');
+      this.adjustHonor(-18, isFaceShot ? 'Reputation Down · Lethal Face Shot' : 'Reputation Down · Murder');
     }
-    this.audio.playScream('horror', 0.56);
+    this.audio.playScream('horror', isFaceShot ? 0.72 : 0.56);
   }
 
   private adjustHonor(delta: number, message: string) {
@@ -1986,6 +2167,9 @@ export class FrontierEngine {
     crime: 'assault' | 'robbery' | 'gunshot' | 'explosion',
     victim?: NpcEntity,
   ) {
+    if (victim && (crime === 'assault' || crime === 'gunshot') && this.isSelfDefenseAgainst(victim)) {
+      return;
+    }
     const p = this.getPlayerPos();
     let bestWitness: NpcEntity | null = null;
     let bestWitnessDist = Infinity;
@@ -2006,6 +2190,7 @@ export class FrontierEngine {
       } else if (npc.profile.role === 'outlaw' && (crime === 'gunshot' || crime === 'explosion')) {
         npc.state = 'shoot';
         npc.stateTimer = 20;
+        this.markAggressor(npc);
         this.speak(npc, pickLine('shoot_outlaw'), 'hostile');
       } else if (npc.profile.role === 'brawler' && crime === 'assault' && d < 16) {
         npc.state = 'fight';
@@ -2045,7 +2230,86 @@ export class FrontierEngine {
     }
   }
 
-  private fireGun(kind: 'revolver' | 'shotgun' | 'repeater') {
+  private spawnShellCasing(kind: FirearmWeapon, asMag = false) {
+    let slot: ShellCasingItem | null = null;
+    for (let i = 0; i < this.casingPool.length; i++) {
+      const c = this.casingPool[i];
+      if (!c.active) {
+        slot = c;
+        break;
+      }
+      if (!slot || c.life < slot.life) slot = c;
+    }
+    if (!slot) return;
+
+    const mat = slot.mesh.material as THREE.MeshStandardMaterial;
+    const isShell = !asMag && kind === 'shotgun';
+    if (asMag) {
+      mat.color.setHex(kind === 'repeater' ? 0x4b4a42 : kind === 'deagle' ? 0xd9a441 : 0x262a30);
+      mat.metalness = 0.55;
+      mat.roughness = 0.45;
+      slot.mesh.scale.set(kind === 'repeater' ? 2.6 : 2.1, kind === 'repeater' ? 3.8 : 2.8, 3.0);
+    } else if (isShell) {
+      mat.color.setHex(0xb91c1c);
+      mat.metalness = 0.15;
+      mat.roughness = 0.42;
+      slot.mesh.scale.set(1.65, 1.85, 1.65);
+    } else if (kind === 'deagle') {
+      mat.color.setHex(0xf3c65d);
+      mat.metalness = 0.94;
+      mat.roughness = 0.2;
+      slot.mesh.scale.set(1.25, 1.4, 1.25);
+    } else if (kind === 'repeater') {
+      mat.color.setHex(0xe5b954);
+      mat.metalness = 0.92;
+      mat.roughness = 0.22;
+      slot.mesh.scale.set(0.95, 1.45, 0.95);
+    } else {
+      mat.color.setHex(0xd9a841);
+      mat.metalness = 0.92;
+      mat.roughness = 0.22;
+      slot.mesh.scale.set(0.95, 1.0, 0.95);
+    }
+
+    // Eject cleanly from the player's right weapon receiver in world space!
+    const origin = new THREE.Vector3();
+    this.playerRig.rightElbowPivot.getWorldPosition(origin);
+    const rightVec = new THREE.Vector3(Math.cos(this.playerYaw), 0, -Math.sin(this.playerYaw));
+    const fwdVec = new THREE.Vector3(Math.sin(this.playerYaw), 0, Math.cos(this.playerYaw));
+
+    slot.active = true;
+    slot.isMag = asMag;
+    slot.isShell = isShell;
+    slot.bounces = 0;
+    slot.maxLife = asMag ? 6.5 : 4.2;
+    slot.life = slot.maxLife;
+    slot.mesh.visible = true;
+    slot.mesh.position.copy(origin).addScaledVector(fwdVec, asMag ? 0.24 : 0.18).addScaledVector(rightVec, asMag ? -0.02 : 0.08);
+    slot.mesh.position.y += asMag ? -0.08 : 0.08;
+
+    if (asMag) {
+      slot.vel.set(
+        rightVec.x * (0.4 + Math.random() * 0.4) - fwdVec.x * 0.3,
+        -0.8,
+        rightVec.z * (0.4 + Math.random() * 0.4) - fwdVec.z * 0.3,
+      );
+      slot.rotVel.set((Math.random() - 0.5) * 9, (Math.random() - 0.5) * 6, (Math.random() - 0.5) * 9);
+    } else {
+      const ejectSpd = kind === 'deagle' ? 3.8 : kind === 'repeater' ? 4.2 : kind === 'shotgun' ? 2.9 : 3.2;
+      slot.vel.set(
+        rightVec.x * (ejectSpd + Math.random() * 1.1) - fwdVec.x * (0.6 + Math.random() * 0.7),
+        2.6 + Math.random() * 1.5,
+        rightVec.z * (ejectSpd + Math.random() * 1.1) - fwdVec.z * (0.6 + Math.random() * 0.7),
+      );
+      slot.rotVel.set(
+        18 + Math.random() * 16,
+        (Math.random() - 0.5) * 20,
+        14 + Math.random() * 18,
+      );
+    }
+  }
+
+  private fireGun(kind: FirearmWeapon) {
     if (this.reloading || this.fireCooldown > 0 || this.playerDead) return;
     if (this.weaponAmmo[kind] <= 0) {
       this.startReload();
@@ -2056,38 +2320,107 @@ export class FrontierEngine {
     this.ammo = this.weaponAmmo[kind];
     this.maxAmmo = this.weaponMaxAmmo[kind];
 
+    // Position 3D starburst muzzle flash precisely at active barrel tip!
     if (kind === 'shotgun') {
-      this.fireCooldown = 0.56;
+      this.fireCooldown = 0.52;
       this.audio.playShotgun();
-      this.shakeIntensity = Math.max(this.shakeIntensity, 0.65);
-      this.muzzleFlashTimer = 0.1;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.62);
+      this.muzzleFlashTimer = 0.085;
+      this.recoilVel += 9.5;
+      this.recoilPitch += 0.34;
+      this.camRecoilPitch += 0.052;
+      this.camRecoilYaw += (Math.random() - 0.5) * 0.025;
+      this.fovPunch = Math.min(7.5, this.fovPunch + 5.2);
+      this.pumpAnimTimer = 0.44;
+      this.pumpShellEjected = false;
+      this.playerRig.muzzleFlash.position.set(0, -1.02, 0.18);
+      this.playerRig.muzzleFlash.scale.setScalar(1.55);
+    } else if (kind === 'deagle') {
+      this.fireCooldown = 0.17;
+      this.audio.playDeagle();
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.46);
+      this.muzzleFlashTimer = 0.068;
+      this.recoilVel += 7.8;
+      this.recoilPitch += 0.31;
+      this.camRecoilPitch += 0.044;
+      this.camRecoilYaw += (Math.random() - 0.5) * 0.02;
+      this.fovPunch = Math.min(7.0, this.fovPunch + 3.8);
+      this.slideKick = 1.0;
+      this.spawnShellCasing('deagle');
+      this.playerRig.muzzleFlash.position.set(0, -0.58, 0.136);
+      this.playerRig.muzzleFlash.scale.setScalar(1.38);
     } else if (kind === 'repeater') {
-      this.fireCooldown = 0.105;
+      // Crisp rapid semi-automatic carbine!
+      this.fireCooldown = 0.092;
       this.audio.playRepeater();
-      this.shakeIntensity = Math.max(this.shakeIntensity, 0.16);
-      this.muzzleFlashTimer = 0.04;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.18);
+      this.muzzleFlashTimer = 0.042;
+      this.recoilVel += 4.2;
+      this.recoilPitch += 0.15;
+      this.camRecoilPitch += 0.019;
+      this.camRecoilYaw += (Math.random() - 0.5) * 0.012;
+      this.fovPunch = Math.min(5.5, this.fovPunch + 2.0);
+      this.slideKick = 1.0;
+      this.spawnShellCasing('repeater');
+      this.playerRig.muzzleFlash.position.set(0, -1.06, 0.164);
+      this.playerRig.muzzleFlash.scale.setScalar(1.12);
     } else {
-      this.fireCooldown = 0.16;
+      // Glock 19 rapid semi-automatic 9mm pistol!
+      this.fireCooldown = 0.105;
       this.audio.playGunshot(false);
-      this.shakeIntensity = Math.max(this.shakeIntensity, 0.22);
-      this.muzzleFlashTimer = 0.05;
+      this.shakeIntensity = Math.max(this.shakeIntensity, 0.21);
+      this.muzzleFlashTimer = 0.048;
+      this.recoilVel += 4.8;
+      this.recoilPitch += 0.19;
+      this.camRecoilPitch += 0.022;
+      this.camRecoilYaw += (Math.random() - 0.5) * 0.013;
+      this.fovPunch = Math.min(5.5, this.fovPunch + 2.2);
+      this.slideKick = 1.0;
+      this.spawnShellCasing('revolver');
+      this.playerRig.muzzleFlash.position.set(0, -0.50, 0.118);
+      this.playerRig.muzzleFlash.scale.setScalar(0.95);
     }
 
+    this.recoilYaw += (Math.random() - 0.5) * 0.07;
+    this.playerRig.muzzleFlash.rotation.set(Math.PI / 2, Math.random() * Math.PI * 2, 0);
+    this.playerRig.muzzleFlash.visible = true;
+    this.gunSmokeTimer = 0.09;
     this.swingPlayerArm(true);
+
+    // Snap player torso toward camera aim instantly on every shot
+    this.playerYaw = this.lerpAngle(this.playerYaw, this.cameraYaw + Math.PI, 0.72);
 
     const p = this.getPlayerPos();
     const aimOrigin = _v1.copy(this.camera.position);
     const baseDir = _v2.set(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
 
-    this.muzzleLight.position.set(p.x, p.y + 1.1, p.z).addScaledVector(baseDir, 1.2);
-    this.muzzleLight.intensity = kind === 'shotgun' ? 24 : 11;
+    this.muzzleLight.position.set(p.x, p.y + 1.1, p.z).addScaledVector(baseDir, 1.25);
+    this.muzzleLight.intensity = kind === 'shotgun' ? 28 : kind === 'deagle' ? 22 : 14;
+
+    // Subtle puff of gunsmoke out the barrel!
+    const smokePos = new THREE.Vector3();
+    this.playerRig.muzzleFlash.getWorldPosition(smokePos);
+    this.spawnPooledParticle(
+      smokePos.x,
+      smokePos.y,
+      smokePos.z,
+      baseDir.x * 1.4 + (Math.random() - 0.5) * 0.6,
+      0.7 + Math.random() * 0.6,
+      baseDir.z * 1.4 + (Math.random() - 0.5) * 0.6,
+      0xd8d8df,
+      kind === 'shotgun' ? 0.16 : 0.09,
+      0.42,
+      0.34,
+      -0.4,
+      2.4,
+    );
 
     const pellets = kind === 'shotgun' ? 8 : 1;
-    const spread = kind === 'shotgun' ? 0.085 : kind === 'repeater' ? 0.006 : 0.008;
-    const range = kind === 'shotgun' ? 36 : kind === 'repeater' ? 165 : 120;
-    const propForce = kind === 'shotgun' ? 260 : kind === 'repeater' ? 185 : 155;
-    const hitNpcDmgScale = kind === 'shotgun' ? 0.55 : kind === 'repeater' ? 1.1 : 0.95;
-    const knockScale = kind === 'shotgun' ? 0.52 : kind === 'repeater' ? 1.05 : 0.95;
+    const spread = kind === 'shotgun' ? 0.085 : kind === 'deagle' ? 0.005 : kind === 'repeater' ? 0.004 : 0.007;
+    const range = kind === 'shotgun' ? 36 : kind === 'repeater' ? 175 : kind === 'deagle' ? 145 : 125;
+    const propForce = kind === 'shotgun' ? 260 : kind === 'deagle' ? 245 : kind === 'repeater' ? 190 : 155;
+    const hitNpcDmgScale = kind === 'shotgun' ? 0.55 : kind === 'deagle' ? 1.65 : kind === 'repeater' ? 1.12 : 0.95;
+    const knockScale = kind === 'shotgun' ? 0.52 : kind === 'deagle' ? 1.48 : kind === 'repeater' ? 1.08 : 0.95;
 
     for (let i = 0; i < pellets; i++) {
       const dir = _v4.copy(baseDir);
@@ -2115,7 +2448,14 @@ export class FrontierEngine {
             { x: hit.point.x, y: hit.point.y, z: hit.point.z },
             true,
           );
-          this.applyVehicleDamage(vehRef, kind === 'shotgun' ? 9 : kind === 'repeater' ? 5 : 4, hit.point.x, hit.point.y, hit.point.z, 0.35);
+          this.applyVehicleDamage(
+            vehRef,
+            kind === 'shotgun' ? 9 : kind === 'deagle' ? 8 : kind === 'repeater' ? 5 : 4,
+            hit.point.x,
+            hit.point.y,
+            hit.point.z,
+            0.35,
+          );
           this.hitMarker = 1.0;
         }
 
@@ -2145,31 +2485,30 @@ export class FrontierEngine {
               hitNpcDmgScale,
               knockScale,
               kind === 'shotgun',
-              kind === 'repeater',
+              kind === 'repeater' || kind === 'deagle',
               voxelKey,
             );
           }
         }
       }
 
-      const tracerStartX = p.x + baseDir.x * 0.9;
-      const tracerStartY = p.y + 0.9 + baseDir.y * 0.9;
-      const tracerStartZ = p.z + baseDir.z * 0.9;
       const tGeo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(tracerStartX, tracerStartY, tracerStartZ),
+        smokePos.clone(),
         endPoint.clone(),
       ]);
       const tMat = new THREE.LineBasicMaterial({
-        color: kind === 'shotgun' ? 0xffbb55 : kind === 'repeater' ? 0xfff0b8 : 0xffdf99,
+        color: kind === 'shotgun' ? 0xffbb55 : kind === 'deagle' ? 0xffe49e : kind === 'repeater' ? 0xfff0b8 : 0xffdf99,
         transparent: true,
-        opacity: kind === 'shotgun' ? 0.72 : 0.9,
+        opacity: kind === 'shotgun' ? 0.72 : kind === 'deagle' ? 0.96 : 0.9,
       });
       const line = new THREE.Line(tGeo, tMat);
       this.scene.add(line);
-      this.tracers.push({ line, life: kind === 'shotgun' ? 0.065 : 0.085 });
+      this.tracers.push({ line, life: kind === 'shotgun' ? 0.065 : kind === 'deagle' ? 0.1 : 0.082 });
     }
 
-    this.alertNearbyNpcs(p.x, p.z, 'gunshot');
+    if (!this.isSelfDefenseAgainst(null)) {
+      this.alertNearbyNpcs(p.x, p.z, 'gunshot');
+    }
     if (this.weaponAmmo[kind] === 0) this.startReload();
   }
 
@@ -2265,7 +2604,7 @@ export class FrontierEngine {
       },
     );
 
-    // Extra wet crimson droplet cubes spray out from every carved wound
+    // Extra wet blue droplet cubes spray out from every carved wound + real Box3D.wasm wall-sticking spray!
     const droplets = Math.min(4, Math.max(1, Math.ceil(carved * 0.45)));
     for (let i = 0; i < droplets; i++) {
       this.spawnColoredVoxel(
@@ -2273,10 +2612,26 @@ export class FrontierEngine {
         hitPoint.y,
         hitPoint.z,
         dir,
-        Math.random() < 0.5 ? 0xb81616 : 0x720e12,
+        pickBlueBloodColor(),
         true,
         0.042 + Math.random() * 0.025,
       );
+    }
+    if (this.bloodSystem && carved > 0) {
+      this.bloodSystem.spawnBloodSpray(
+        hitPoint,
+        dir,
+        zone === 'head' ? 9 : 6,
+        zone === 'head' ? 10.2 : 8.4,
+        0.55,
+      );
+    }
+
+    // Any real face/head voxel damage is IMMEDIATELY lethal!
+    if ((zone === 'head' || voxelKey === 'head') && carved > 0 && npc.state !== 'dead') {
+      npc.health = 0;
+      this.killNpc(npc, true, { x: dir.x, y: dir.y, z: dir.z });
+      this.spawnGroundSplatter(hitPoint.x, hitPoint.z, 0.72);
     }
   }
 
@@ -2293,7 +2648,7 @@ export class FrontierEngine {
       const isWood = mode === 'wood';
       const isBone = !isWood && r > 0.84;
       const isFlesh = !isWood && !isBone && r > 0.45;
-      const colorHex = isWood ? 0x8f5b2e : isBone ? 0xe8e0cb : isFlesh ? 0x6c0f0f : 0xb81616;
+      const colorHex = isWood ? 0x8f5b2e : isBone ? 0xe8e0cb : isFlesh ? 0x0b3a7a : pickBlueBloodColor();
       const size = isWood
         ? 0.065 + Math.random() * 0.07
         : isBone
@@ -2338,7 +2693,7 @@ export class FrontierEngine {
   ) {
     this.hitMarker = 1.0;
     npc.lastHitTime = this.elapsed;
-    this.spawnDustBurst(point.x, point.y, point.z, isShotgun ? 3 : 6, 0xb83828);
+    this.spawnDustBurst(point.x, point.y, point.z, isShotgun ? 3 : 6, 0x0ea5e9);
     // Real volumetric 3D crater carving into NPC voxel layers (skin/cloth -> meat/brain -> bone/skull)!
     const carveRadius = isShotgun ? 0.15 : isRepeater ? 0.135 : 0.115;
     const breakBone = isShotgun || isRepeater || zone === 'head';
@@ -2347,52 +2702,60 @@ export class FrontierEngine {
 
     const isDead = npc.state === 'dead';
     if (isDead) {
-      const rd = this.activateNpcRagdoll(npc);
+      const rd = this.activateNpcRagdoll(npc, zone, dir);
       rd.applyImpulseToZone(zone, dir.x * 290 * knockScale, 120 * knockScale, dir.z * 290 * knockScale);
       if (isShotgun && Math.random() < 0.35) this.spawnGroundSplatter(point.x, point.z, 0.6);
       return;
     }
 
     npc.disposition = -100;
+    const isFaceShot = zone === 'head' || voxelKey === 'head';
 
-    if (zone === 'head') {
-      this.popNpcHat(npc, dir.x * 7 + (Math.random() - 0.5) * 3, 6.2, dir.z * 7 + (Math.random() - 0.5) * 3);
-      npc.health -= Math.round(110 * dmgScale);
-      this.enterRagdoll(npc, dir.x * 680 * knockScale, 260 * knockScale, dir.z * 680 * knockScale, 5.0, 'head');
-      if (!isShotgun || Math.random() < 0.45) this.spawnGroundSplatter(point.x, point.z, isShotgun ? 0.78 : 0.55);
+    if (isFaceShot) {
+      // ANY damage to their face/head is an instant kill — even a single graze or pellet!
+      this.popNpcHat(npc, dir.x * 8 + (Math.random() - 0.5) * 3, 6.8, dir.z * 8 + (Math.random() - 0.5) * 3);
+      npc.health = 0;
+      this.hitMarker = 1.25;
+      this.enterRagdoll(npc, dir.x * 760 * knockScale, 280 * knockScale, dir.z * 760 * knockScale, 5.5, 'head', dir);
+      this.spawnGroundSplatter(point.x, point.z, isShotgun ? 0.92 : 0.72);
+      this.killNpc(npc, true, { x: dir.x, y: dir.y, z: dir.z });
+      return;
     } else if (zone === 'arm') {
       npc.health -= Math.round(28 * dmgScale);
       this.disarmNpc(npc);
       this.audio.playScream('pain', 0.5);
       this.speak(npc, pickLine('shoot_arm'), 'panic', 3.4);
-      this.enterRagdoll(npc, dir.x * 360 * knockScale, 140 * knockScale, dir.z * 360 * knockScale, 2.4, 'arm');
+      this.enterRagdoll(npc, dir.x * 360 * knockScale, 140 * knockScale, dir.z * 360 * knockScale, 2.4, 'arm', dir);
     } else if (zone === 'leg') {
       npc.health -= Math.round(26 * dmgScale);
       npc.limping = true;
       this.audio.playScream('pain', 0.5);
       this.speak(npc, pickLine('shoot_leg'), 'panic', 3.4);
-      this.enterRagdoll(npc, dir.x * 320 * knockScale, 110 * knockScale, dir.z * 320 * knockScale, 2.6, 'leg');
+      this.enterRagdoll(npc, dir.x * 320 * knockScale, 110 * knockScale, dir.z * 320 * knockScale, 2.6, 'leg', dir);
     } else {
       npc.health -= Math.round(48 * dmgScale);
       this.audio.playScream('pain', 0.45);
-      this.enterRagdoll(npc, dir.x * 540 * knockScale, 210 * knockScale, dir.z * 540 * knockScale, 3.2, 'torso');
+      this.enterRagdoll(npc, dir.x * 540 * knockScale, 210 * knockScale, dir.z * 540 * knockScale, 3.2, 'torso', dir);
       this.speak(npc, pickLine('shove'), 'hostile', 2.8);
     }
 
-    if (npc.health <= 0) {
-      this.killNpc(npc);
+    if (npc.health <= 0 && npc.state !== 'dead') {
+      this.killNpc(npc, false, { x: dir.x, y: dir.y, z: dir.z });
       this.spawnGroundSplatter(point.x, point.z, isShotgun ? 0.95 : 0.65);
-    } else {
+    } else if (!this.isSelfDefenseAgainst(npc)) {
       this.alertNearbyNpcs(point.x, point.z, 'gunshot', npc);
     }
   }
 
   private startReload() {
     const k = this.activeWeapon;
-    if (k !== 'revolver' && k !== 'shotgun' && k !== 'repeater') return;
+    if (k !== 'revolver' && k !== 'deagle' && k !== 'shotgun' && k !== 'repeater') return;
     if (this.reloading || this.weaponAmmo[k] >= this.weaponMaxAmmo[k]) return;
     this.reloading = true;
-    this.reloadTimer = k === 'shotgun' ? 1.35 : k === 'repeater' ? 1.25 : 1.05;
+    this.reloadDuration = k === 'shotgun' ? 1.38 : k === 'repeater' ? 1.24 : k === 'deagle' ? 1.15 : 1.02;
+    this.reloadTimer = this.reloadDuration;
+    this.reloadMagDropped = false;
+    this.reloadRackPlayed = false;
     this.audio.playReload();
   }
 
@@ -2574,6 +2937,7 @@ export class FrontierEngine {
     this.hasPlayerPrevVel = false;
     this.playerImpactAccum = 0;
     this.playerImpactCooldown = 0;
+    this.underAttackTimer = 0;
     this.pushNotif('Recovered at Red Mesa', 'info');
     this.emitHud('');
   }
@@ -2582,6 +2946,7 @@ export class FrontierEngine {
     if (this.playerDead || amount <= 0) return;
     this.health = Math.max(0, this.health - amount);
     this.damageFlash = 1.0;
+    this.flinchTimer = 0.28;
     this.shakeIntensity = Math.max(this.shakeIntensity, 0.35);
     if (this.health <= 0) {
       this.playerDead = true;
@@ -2766,10 +3131,11 @@ export class FrontierEngine {
         e.preventDefault();
         this.toggleDeadEye();
       } else if (e.code === 'Digit1') this.setWeapon('revolver');
-      else if (e.code === 'Digit2') this.setWeapon('shotgun');
-      else if (e.code === 'Digit3') this.setWeapon('repeater');
-      else if (e.code === 'Digit4') this.setWeapon('lasso');
-      else if (e.code === 'Digit5') this.setWeapon('fists');
+      else if (e.code === 'Digit2') this.setWeapon('deagle');
+      else if (e.code === 'Digit3') this.setWeapon('shotgun');
+      else if (e.code === 'Digit4') this.setWeapon('repeater');
+      else if (e.code === 'Digit5') this.setWeapon('lasso');
+      else if (e.code === 'Digit6') this.setWeapon('fists');
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -2836,11 +3202,20 @@ export class FrontierEngine {
       this.emitHud('');
     };
 
+    const onWheel = (e: WheelEvent) => {
+      if (!this.started || this.playerDead) return;
+      const order: ActiveWeapon[] = ['revolver', 'deagle', 'shotgun', 'repeater', 'lasso', 'fists'];
+      const idx = order.indexOf(this.activeWeapon);
+      const next = (idx + (e.deltaY > 0 ? 1 : -1) + order.length) % order.length;
+      this.setWeapon(order[next]);
+    };
+
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('wheel', onWheel, { passive: true });
     canvas.addEventListener('mousedown', onMouseDown);
     canvas.addEventListener('click', onClickFire);
     canvas.addEventListener('contextmenu', onContext);
@@ -2852,6 +3227,7 @@ export class FrontierEngine {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('mousedown', onMouseDown);
       canvas.removeEventListener('click', onClickFire);
       canvas.removeEventListener('contextmenu', onContext);
@@ -2873,7 +3249,12 @@ export class FrontierEngine {
   }
 
   private fireActiveTool() {
-    if (this.activeWeapon === 'revolver' || this.activeWeapon === 'shotgun' || this.activeWeapon === 'repeater') {
+    if (
+      this.activeWeapon === 'revolver' ||
+      this.activeWeapon === 'deagle' ||
+      this.activeWeapon === 'shotgun' ||
+      this.activeWeapon === 'repeater'
+    ) {
       this.fireGun(this.activeWeapon);
     } else if (this.activeWeapon === 'lasso') {
       this.triggerAction('lasso');
@@ -2926,7 +3307,8 @@ export class FrontierEngine {
       this.deathFade = Math.min(1, this.deathFade + rawDt * 0.85);
       this.deathOrbitAngle += rawDt * 0.34;
       if (this.playerRagdoll) {
-        this.playerRagdoll.update(dt, true, this.elapsed);
+        const prt = this.playerRagdoll.getTorsoPosition(_playerPos);
+        this.playerRagdoll.update(dt, false, this.elapsed, groundHeightAt(prt.x, prt.z));
         this.playerRagdoll.sync();
       }
       this.playerRespawnTimer -= rawDt;
@@ -2950,6 +3332,7 @@ export class FrontierEngine {
     this.syncDynamicProps(dt);
     this.updateEnvironment(dt);
     this.updateParticlesAndTracers(rawDt);
+    this.bloodSystem?.update(dt, this.elapsed);
     this.updateCamera(rawDt);
 
     this.currentTarget = this.started ? this.findBestTarget(18) : null;
@@ -2973,16 +3356,54 @@ export class FrontierEngine {
     if (this.shakeIntensity > 0) this.shakeIntensity = Math.max(0, this.shakeIntensity - rawDt * 2.2);
     if (this.muzzleFlashTimer > 0) {
       this.muzzleFlashTimer -= rawDt;
-      if (this.muzzleFlashTimer <= 0) this.muzzleLight.intensity = 0;
+      if (this.muzzleFlashTimer <= 0) {
+        this.muzzleLight.intensity = 0;
+        if (this.playerRig) this.playerRig.muzzleFlash.visible = false;
+      }
     }
+    if (this.gunSmokeTimer > 0) this.gunSmokeTimer = Math.max(0, this.gunSmokeTimer - rawDt);
+    if (this.flinchTimer > 0) this.flinchTimer = Math.max(0, this.flinchTimer - rawDt);
     if (this.armSwingTimer > 0) this.armSwingTimer = Math.max(0, this.armSwingTimer - rawDt);
+    if (this.underAttackTimer > 0) this.underAttackTimer = Math.max(0, this.underAttackTimer - rawDt);
+
+    // Critically damped spring-damper weapon recoil solver
+    const springK = 220;
+    const dampD = 22;
+    this.recoilVel += (-springK * this.recoilKick - dampD * this.recoilVel) * rawDt;
+    this.recoilKick = Math.max(0, this.recoilKick + this.recoilVel * rawDt);
+    this.recoilPitch = THREE.MathUtils.damp(this.recoilPitch, 0, 14, rawDt);
+    this.recoilYaw = THREE.MathUtils.damp(this.recoilYaw, 0, 14, rawDt);
+    this.camRecoilPitch = THREE.MathUtils.damp(this.camRecoilPitch, 0, 15, rawDt);
+    this.camRecoilYaw = THREE.MathUtils.damp(this.camRecoilYaw, 0, 15, rawDt);
+    this.fovPunch = THREE.MathUtils.damp(this.fovPunch, 0, 13, rawDt);
+    this.slideKick = THREE.MathUtils.damp(this.slideKick, 0, 22, rawDt);
+    this.drawProgress = Math.min(1, this.drawProgress + rawDt * 4.4);
+
+    // M870 pump rack timing & 12-gauge red shell ejection mid-stroke
+    if (this.pumpAnimTimer > 0) {
+      this.pumpAnimTimer = Math.max(0, this.pumpAnimTimer - rawDt);
+      if (!this.pumpShellEjected && this.pumpAnimTimer < 0.25) {
+        this.pumpShellEjected = true;
+        this.audio.playSlideRack();
+        this.spawnShellCasing('shotgun');
+      }
+    }
 
     if (this.reloading) {
       this.reloadTimer -= rawDt;
+      const prog = 1 - Math.max(0, this.reloadTimer / Math.max(0.1, this.reloadDuration));
+      const k = this.activeWeapon;
+      if (!this.reloadMagDropped && prog >= 0.22 && (k === 'revolver' || k === 'deagle' || k === 'repeater')) {
+        this.reloadMagDropped = true;
+        this.spawnShellCasing(k, true);
+      }
+      if (!this.reloadRackPlayed && prog >= 0.68 && (k === 'revolver' || k === 'deagle' || k === 'shotgun' || k === 'repeater')) {
+        this.reloadRackPlayed = true;
+        this.audio.playSlideRack();
+      }
       if (this.reloadTimer <= 0) {
         this.reloading = false;
-        const k = this.activeWeapon;
-        if (k === 'revolver' || k === 'shotgun' || k === 'repeater') {
+        if (k === 'revolver' || k === 'deagle' || k === 'shotgun' || k === 'repeater') {
           this.weaponAmmo[k] = this.weaponMaxAmmo[k];
           this.ammo = this.weaponAmmo[k];
         }
@@ -3023,7 +3444,8 @@ export class FrontierEngine {
     if (this.playerImpactCooldown > 0) this.playerImpactCooldown -= rawDt;
 
     if (this.playerRagdoll) {
-      this.playerRagdoll.update(dt, true, this.elapsed);
+      const prt = this.playerRagdoll.getTorsoPosition(_playerPos);
+      this.playerRagdoll.update(dt, true, this.elapsed, groundHeightAt(prt.x, prt.z));
       this.playerRagdoll.sync();
       const rt = this.playerRagdoll.getTorsoPosition(_playerPos);
       const pCur = this.playerBody.translation();
@@ -3271,28 +3693,179 @@ export class FrontierEngine {
 
     this.playerBody.setLinvel({ x: vx, y: vy, z: vz }, true);
 
-    // Sync player visual rig upright with articulated knees and elbows
+    // Cinema-grade full-body procedural animation (locomotion, two-handed aim, recoil springs, reload choreography, draw arc!)
     this.playerRig.root.position.set(pt.x, pt.y - 0.88, pt.z);
     this.playerRig.root.rotation.set(0, this.playerYaw, 0);
-    this.playerRig.bodyPivot.rotation.set(0, 0, 0);
-    this.playerRig.headPivot.rotation.set(0, 0, 0);
-    const moving = len > 0.01;
-    const swing = moving ? Math.sin(this.playerWalkCycle) * (sprinting ? 0.72 : 0.48) : 0;
-    const kneeFlexL = moving ? Math.max(0.08, Math.cos(this.playerWalkCycle) * (sprinting ? 0.85 : 0.48) + 0.12) : 0.04;
-    const kneeFlexR = moving ? Math.max(0.08, -Math.cos(this.playerWalkCycle) * (sprinting ? 0.85 : 0.48) + 0.12) : 0.04;
-    this.playerRig.leftLegPivot.rotation.set(swing, 0, 0);
-    this.playerRig.rightLegPivot.rotation.set(-swing, 0, 0);
-    this.playerRig.leftKneePivot.rotation.set(kneeFlexL, 0, 0);
-    this.playerRig.rightKneePivot.rotation.set(kneeFlexR, 0, 0);
-    this.playerRig.leftArmPivot.rotation.set(-swing * 0.65, 0, 0);
-    this.playerRig.leftElbowPivot.rotation.set(moving ? (sprinting ? -1.15 : -0.45) : -0.18, 0, 0);
 
-    if (this.isAiming || this.armSwingTimer > 0) {
-      this.playerRig.rightArmPivot.rotation.x = -Math.PI / 2 + (this.armSwingTimer > 0 ? 0.35 : 0);
-      this.playerRig.rightElbowPivot.rotation.set(this.armSwingTimer > 0 ? -0.32 : -0.1, 0, 0);
+    const moving = len > 0.01;
+    const targetSpeed = moving ? (sprinting ? 1.0 : 0.56) : 0.0;
+    this.smoothMoveSpeed = THREE.MathUtils.damp(this.smoothMoveSpeed, targetSpeed, 10, rawDt);
+    const airborne = !grounded;
+    const breath = Math.sin(this.elapsed * 2.15) * 0.012;
+    const isGun =
+      this.activeWeapon === 'revolver' ||
+      this.activeWeapon === 'deagle' ||
+      this.activeWeapon === 'shotgun' ||
+      this.activeWeapon === 'repeater';
+    const isLongGun = this.activeWeapon === 'shotgun' || this.activeWeapon === 'repeater';
+    const aimTarget = isGun && (this.isAiming || this.armSwingTimer > 0 || this.reloading) ? 1.0 : 0.0;
+    this.aimBlend = THREE.MathUtils.damp(this.aimBlend, aimTarget, 14, rawDt);
+
+    // Smooth strafe/acceleration torso lean & hip bob
+    const leanZTarget = -sideInput * (sprinting ? 0.14 : 0.08);
+    const leanXTarget = fwdInput * (sprinting ? 0.16 : 0.06) + this.smoothMoveSpeed * 0.05;
+    this.moveLeanX = THREE.MathUtils.damp(this.moveLeanX, leanXTarget, 9, rawDt);
+    this.moveLeanZ = THREE.MathUtils.damp(this.moveLeanZ, leanZTarget, 9, rawDt);
+
+    const wPhase = this.playerWalkCycle;
+    const hipBob = Math.abs(Math.sin(wPhase)) * (sprinting ? 0.075 : 0.04) * this.smoothMoveSpeed;
+    const swing = Math.sin(wPhase) * (sprinting ? 0.78 : 0.52) * this.smoothMoveSpeed;
+    const counterTwist = Math.sin(wPhase) * (sprinting ? 0.16 : 0.085) * this.smoothMoveSpeed * (1 - this.aimBlend * 0.8);
+    const recoilLean = -this.recoilPitch * 0.34;
+    const flinchX = this.flinchTimer > 0 ? Math.sin(this.flinchTimer * 28) * this.flinchTimer * 0.45 : 0;
+
+    // Reload choreography progress (0..1)
+    const rProg = this.reloading ? 1 - Math.max(0, this.reloadTimer / Math.max(0.1, this.reloadDuration)) : 0;
+    const rBell = this.reloading ? Math.sin(Math.min(1, rProg) * Math.PI) : 0;
+    const rDrop = this.reloading && rProg < 0.5 ? Math.sin((rProg / 0.5) * Math.PI) : 0;
+    const rRack = this.reloading && rProg > 0.58 && rProg < 0.86 ? Math.sin(((rProg - 0.58) / 0.28) * Math.PI) : 0;
+    const drawLift = 1 - Math.pow(1 - this.drawProgress, 3);
+
+    this.playerRig.bodyPivot.position.y = 0.92 + hipBob + breath;
+    this.playerRig.bodyPivot.rotation.set(
+      this.moveLeanX + recoilLean + flinchX + rBell * 0.08,
+      counterTwist + this.aimBlend * -0.14 + rBell * -0.18 + this.recoilYaw * 0.35,
+      this.moveLeanZ + rBell * 0.06,
+    );
+
+    // Subtle head look pitch tracking
+    const lookPitch = THREE.MathUtils.clamp(-this.cameraPitch * 0.55, -0.35, 0.35);
+    this.playerRig.headPivot.rotation.set(
+      lookPitch * (0.4 + this.aimBlend * 0.6) - this.recoilPitch * 0.18 + flinchX * 0.6,
+      this.aimBlend * 0.14 + rBell * 0.12,
+      breath * 1.4,
+    );
+
+    // Articulated legs with airborne tuck
+    if (airborne) {
+      this.playerRig.leftLegPivot.rotation.set(-0.42, 0, -0.05);
+      this.playerRig.rightLegPivot.rotation.set(0.28, 0, 0.05);
+      this.playerRig.leftKneePivot.rotation.set(0.72, 0, 0);
+      this.playerRig.rightKneePivot.rotation.set(0.55, 0, 0);
     } else {
-      this.playerRig.rightArmPivot.rotation.x = swing * 0.55;
-      this.playerRig.rightElbowPivot.rotation.set(moving ? (sprinting ? -1.1 : -0.42) : -0.2, 0, 0);
+      const kneeFlexL = Math.max(0.05, Math.cos(wPhase) * (sprinting ? 0.9 : 0.5) + 0.14) * this.smoothMoveSpeed + 0.04;
+      const kneeFlexR = Math.max(0.05, -Math.cos(wPhase) * (sprinting ? 0.9 : 0.5) + 0.14) * this.smoothMoveSpeed + 0.04;
+      this.playerRig.leftLegPivot.rotation.set(swing, 0, 0);
+      this.playerRig.rightLegPivot.rotation.set(-swing, 0, 0);
+      this.playerRig.leftKneePivot.rotation.set(kneeFlexL, 0, 0);
+      this.playerRig.rightKneePivot.rotation.set(kneeFlexR, 0, 0);
+    }
+
+    // Arms: Two-handed Weaver/C-clamp aim, draw arc, crisp recoil snap, and full 4-beat tactical reload!
+    if (isGun) {
+      const aimPitch = -Math.PI / 2 + THREE.MathUtils.clamp(-this.cameraPitch * 0.85, -0.58, 0.68);
+      const restRightX = swing * 0.45 + 0.18;
+      const restRightElbow = moving ? (sprinting ? -1.05 : -0.52) : -0.44 + breath * 1.5;
+
+      // Weapon draw raise arc
+      const drawDrop = (1 - drawLift) * 0.95;
+
+      // Firing recoil snap & pump dip
+      const recUp = -this.recoilPitch * 0.95;
+      const recBack = this.recoilKick * 0.14;
+      const pumpDip = this.pumpAnimTimer > 0 ? Math.sin((this.pumpAnimTimer / 0.44) * Math.PI) * 0.16 : 0;
+
+      // Right gun arm
+      const targetRArmX =
+        THREE.MathUtils.lerp(restRightX, aimPitch, this.aimBlend) +
+        drawDrop +
+        recUp +
+        pumpDip +
+        rBell * 0.32;
+      const targetRArmY = this.aimBlend * -0.06 + this.recoilYaw * 0.8 + rBell * 0.38;
+      const targetRArmZ = this.aimBlend * -0.04 + rBell * -0.28;
+      this.playerRig.rightArmPivot.rotation.set(targetRArmX, targetRArmY, targetRArmZ);
+      this.playerRig.rightElbowPivot.rotation.set(
+        THREE.MathUtils.lerp(restRightElbow, -0.08, this.aimBlend) - recBack * 2.2 - rBell * 0.45,
+        0,
+        rBell * 0.28,
+      );
+
+      // Left support arm: crosses chest to cup pistol grip or hold rifle handguard, drops empty mag, slams fresh mag, racks slide!
+      if (this.reloading) {
+        const reachMag = rProg < 0.6 ? -0.95 - rDrop * 0.38 : -1.42 + rRack * -0.18;
+        const reachCross = rProg < 0.6 ? 0.56 : 0.48 - rRack * 0.12;
+        this.playerRig.leftArmPivot.rotation.set(reachMag, reachCross, 0.28);
+        this.playerRig.leftElbowPivot.rotation.set(rProg < 0.6 ? -1.15 + rDrop * 0.45 : -0.95 - rRack * 0.35, 0, 0);
+      } else if (this.aimBlend > 0.05) {
+        const supportReachX = isLongGun ? aimPitch - 0.06 : aimPitch + 0.16;
+        const supportYaw = isLongGun ? 0.48 : 0.58;
+        const supportElbow = isLongGun ? -0.52 - pumpDip * 1.8 : -0.68 - recBack * 1.4;
+        this.playerRig.leftArmPivot.rotation.set(
+          THREE.MathUtils.lerp(-swing * 0.58, supportReachX + recUp * 0.65, this.aimBlend),
+          THREE.MathUtils.lerp(0, supportYaw, this.aimBlend),
+          THREE.MathUtils.lerp(0, -0.16, this.aimBlend),
+        );
+        this.playerRig.leftElbowPivot.rotation.set(
+          THREE.MathUtils.lerp(moving ? -0.65 : -0.22, supportElbow, this.aimBlend),
+          0,
+          0,
+        );
+      } else {
+        this.playerRig.leftArmPivot.rotation.set(-swing * 0.68, 0, 0);
+        this.playerRig.leftElbowPivot.rotation.set(moving ? (sprinting ? -1.18 : -0.46) : -0.2, 0, 0);
+      }
+
+      // Animate real reciprocating weapon slides, bolts, M870 pump, and detachable mags!
+      const glockSlide = this.playerRig.revolverSlide;
+      const glockBaseZ = (glockSlide.userData.baseZ as number) ?? 0.075;
+      const glockEmptyLock = this.weaponAmmo.revolver === 0 || (this.reloading && this.activeWeapon === 'revolver' && rProg < 0.78);
+      const glockOffset = this.activeWeapon === 'revolver' ? (glockEmptyLock ? -0.075 : -this.slideKick * 0.085 - rRack * 0.085) : 0;
+      glockSlide.position.z = glockBaseZ + glockOffset;
+
+      const deagleSlide = this.playerRig.deagleSlide;
+      const deagleBaseZ = (deagleSlide.userData.baseZ as number) ?? 0.005;
+      const deagleEmptyLock = this.weaponAmmo.deagle === 0 || (this.reloading && this.activeWeapon === 'deagle' && rProg < 0.78);
+      const deagleOffset = this.activeWeapon === 'deagle' ? (deagleEmptyLock ? -0.082 : -this.slideKick * 0.095 - rRack * 0.095) : 0;
+      deagleSlide.position.z = deagleBaseZ + deagleOffset;
+
+      const bolt = this.playerRig.repeaterBolt;
+      const boltBaseZ = (bolt.userData.baseZ as number) ?? 0.05;
+      const boltOffset = this.activeWeapon === 'repeater' ? -this.slideKick * 0.09 - rRack * 0.1 : 0;
+      bolt.position.z = boltBaseZ + boltOffset;
+
+      const pump = this.playerRig.shotgunPump;
+      const pumpBaseZ = (pump.userData.baseZ as number) ?? 0.32;
+      const pumpStroke = this.pumpAnimTimer > 0 ? Math.sin((this.pumpAnimTimer / 0.44) * Math.PI) * -0.14 : -rRack * 0.14;
+      pump.position.z = pumpBaseZ + pumpStroke;
+
+      // Detachable mag slides down & snaps back up during reload!
+      const glockMag = this.playerRig.revolverMag;
+      const glockMagBaseY = (glockMag.userData.baseY as number) ?? -0.062;
+      glockMag.visible = !(this.reloading && this.activeWeapon === 'revolver' && rProg > 0.22 && rProg < 0.48);
+      glockMag.position.y = glockMagBaseY - (this.reloading && this.activeWeapon === 'revolver' ? rDrop * 0.18 : 0);
+
+      const deagleMag = this.playerRig.deagleMag;
+      const deagleMagBaseY = (deagleMag.userData.baseY as number) ?? -0.068;
+      deagleMag.visible = !(this.reloading && this.activeWeapon === 'deagle' && rProg > 0.22 && rProg < 0.48);
+      deagleMag.position.y = deagleMagBaseY - (this.reloading && this.activeWeapon === 'deagle' ? rDrop * 0.2 : 0);
+
+      const rifleMag = this.playerRig.repeaterMag;
+      const rifleMagBaseY = (rifleMag.userData.baseY as number) ?? -0.085;
+      rifleMag.visible = !(this.reloading && this.activeWeapon === 'repeater' && rProg > 0.22 && rProg < 0.48);
+      rifleMag.position.y = rifleMagBaseY - (this.reloading && this.activeWeapon === 'repeater' ? rDrop * 0.24 : 0);
+    } else {
+      // Unarmed / Grapple punches & dynamic swing
+      this.playerRig.leftArmPivot.rotation.set(-swing * 0.68, 0, 0);
+      this.playerRig.leftElbowPivot.rotation.set(moving ? (sprinting ? -1.18 : -0.46) : -0.2, 0, 0);
+      if (this.armSwingTimer > 0) {
+        const pSwing = Math.sin((this.armSwingTimer / 0.28) * Math.PI);
+        this.playerRig.rightArmPivot.rotation.set(-Math.PI / 2 - pSwing * 0.35, pSwing * 0.25, 0);
+        this.playerRig.rightElbowPivot.rotation.set(-0.22, 0, 0);
+      } else {
+        this.playerRig.rightArmPivot.rotation.set(swing * 0.58, 0, 0);
+        this.playerRig.rightElbowPivot.rotation.set(moving ? (sprinting ? -1.1 : -0.42) : -0.2, 0, 0);
+      }
     }
     void dt;
   }
@@ -3461,11 +4034,14 @@ export class FrontierEngine {
             this.popNpcHat(npc, dirX * 7, 6.5, dirZ * 7);
             this.carveNpcVoxel(npc, 'torso', _v3.set(nt.x, nt.y + 0.35, nt.z), _v2.set(dirX, 0.4, dirZ), 0.16, spd > 10, 9, 'torso');
             const launch = Math.min(1100, 320 + spd * 42);
-            this.enterRagdoll(npc, dirX * launch, 240 + spd * 14, dirZ * launch, 4.2, 'torso');
-            this.speak(npc, pickLine('crash'), 'panic', 3.0);
+            this.enterRagdoll(npc, dirX * launch, 240 + spd * 14, dirZ * launch, 4.2, spd > 9.5 ? 'head' : 'torso', { x: dirX, y: 0.3, z: dirZ });
+            if (spd > 9.5) {
+              this.carveNpcVoxel(npc, 'head', _v4.set(nt.x, nt.y + 0.72, nt.z), _v2.set(dirX, 0.35, dirZ), 0.16, true, 7, 'head');
+            }
+            if ((npc.state as NpcState) !== 'dead') this.speak(npc, pickLine('crash'), 'panic', 3.0);
             npc.health -= Math.round(14 + spd * 2.1);
-            if (npc.health <= 0) {
-              this.killNpc(npc);
+            if (npc.health <= 0 && (npc.state as NpcState) !== 'dead') {
+              this.killNpc(npc, spd > 9.5, { x: dirX, y: 0.3, z: dirZ });
               this.spawnGroundSplatter(nt.x, nt.z, 0.8);
             }
           }
@@ -3488,9 +4064,15 @@ export class FrontierEngine {
       const dzToP = p.z - t.z;
       const distToP = Math.hypot(dxToP, dzToP);
 
+      if (npc.aggroTimer > 0 && npc.state !== 'fight' && npc.state !== 'shoot') {
+        npc.aggroTimer -= dt;
+        if (npc.aggroTimer <= 0) npc.attackedPlayer = false;
+      }
+
       // Sync real 6-body articulated Rapier3D ragdoll + Euphoria active muscles & joint limits!
       if (npc.ragdoll) {
-        npc.ragdoll.update(dt, npc.state !== 'dead', this.elapsed);
+        const nrt = npc.ragdoll.getTorsoPosition(_v1);
+        npc.ragdoll.update(dt, npc.state !== 'dead', this.elapsed, groundHeightAt(nrt.x, nrt.z));
         npc.ragdoll.sync();
         const rt = npc.ragdoll.getTorsoPosition(_v1);
         const moveSq =
@@ -3546,7 +4128,7 @@ export class FrontierEngine {
                 this.audio.playScream(headStruck || dmg >= 22 ? 'horror' : 'pain', 0.48);
               }
               this.spawnDustBurst(rt.x, rt.y, rt.z, 5);
-              if (dmg >= 14) {
+              if (dmg >= 14 || headStruck) {
                 const hitZone: HitZone = headStruck ? 'head' : 'torso';
                 const hitPt = headStruck ? npc.ragdoll.getHeadPosition(_v4) : _v4.set(rt.x, rt.y, rt.z);
                 this.carveNpcVoxel(
@@ -3555,14 +4137,14 @@ export class FrontierEngine {
                   hitPt,
                   _v3.set(0, 0.8, 0),
                   0.14,
-                  dmg >= 22,
+                  headStruck || dmg >= 22,
                   7,
                   headStruck ? 'head' : 'torso',
                 );
-                this.spawnGroundSplatter(rt.x, rt.z, 0.52);
+                this.spawnGroundSplatter(rt.x, rt.z, headStruck ? 0.72 : 0.52);
               }
-              if (npc.health <= 0) {
-                this.killNpc(npc);
+              if ((headStruck || npc.health <= 0) && (npc.state as NpcState) !== 'dead') {
+                this.killNpc(npc, headStruck);
                 this.spawnGroundSplatter(rt.x, rt.z, 0.85);
               }
             }
@@ -3694,6 +4276,7 @@ export class FrontierEngine {
             moveSpeed = npc.limping ? 2.5 : 5.4;
           } else if (npc.attackCooldown <= 0) {
             npc.attackCooldown = 1.1;
+            this.markAggressor(npc);
             npc.rig.rightArmPivot.rotation.x = -1.55;
             npc.rig.rightElbowPivot.rotation.x = -0.18;
             this.audio.playImpact(0.8);
@@ -3723,6 +4306,7 @@ export class FrontierEngine {
         if (distToP > 19) moveSpeed = npc.limping ? 2.2 : 4.2;
         if (distToP < 36 && npc.attackCooldown <= 0) {
           npc.attackCooldown = 1.4 + Math.random() * 0.9;
+          this.markAggressor(npc);
           this.audio.playGunshot(true);
           const accuracy = npc.profile.role === 'sheriff' ? 0.42 : 0.3;
           if (Math.random() < accuracy && !this.playerDead) {
@@ -3771,6 +4355,7 @@ export class FrontierEngine {
               npc.stateTimer = 14;
               npc.disposition = Math.max(-100, npc.disposition - 35);
               npc.attackCooldown = 0.7;
+              this.markAggressor(npc);
             }
           }
         }
@@ -3953,6 +4538,41 @@ export class FrontierEngine {
       }
     }
 
+    // Step pooled spinning brass casings, shotgun hulls, and dropped magazines
+    for (let i = 0; i < this.casingPool.length; i++) {
+      const c = this.casingPool[i];
+      if (!c.active) continue;
+      c.life -= dt;
+      if (c.life <= 0) {
+        c.active = false;
+        c.mesh.visible = false;
+        continue;
+      }
+      c.vel.y -= 19.62 * dt;
+      c.mesh.position.addScaledVector(c.vel, dt);
+      c.mesh.rotation.x += c.rotVel.x * dt;
+      c.mesh.rotation.y += c.rotVel.y * dt;
+      c.mesh.rotation.z += c.rotVel.z * dt;
+      const gy = groundHeightAt(c.mesh.position.x, c.mesh.position.z) + (c.isMag ? 0.04 : 0.015);
+      if (c.mesh.position.y < gy) {
+        c.mesh.position.y = gy;
+        if (Math.abs(c.vel.y) > 0.7 && c.bounces < 3) {
+          c.vel.y = Math.abs(c.vel.y) * (c.isMag ? 0.25 : 0.42);
+          c.vel.x *= 0.55;
+          c.vel.z *= 0.55;
+          c.rotVel.multiplyScalar(0.52);
+          if (!c.isMag) this.audio.playShellCasing();
+          c.bounces++;
+        } else {
+          c.vel.set(0, 0, 0);
+          c.rotVel.set(0, 0, 0);
+        }
+      }
+      if (c.life < 0.6) {
+        c.mesh.scale.multiplyScalar(0.92);
+      }
+    }
+
     for (let i = this.tracers.length - 1; i >= 0; i--) {
       const tr = this.tracers[i];
       tr.life -= dt;
@@ -4021,16 +4641,22 @@ export class FrontierEngine {
     _desiredCamPos.set(desiredX, desiredY, desiredZ);
     this.camera.position.lerp(_desiredCamPos, 1 - Math.exp(-rawDt * 14));
 
-    // Camera FOV widening at high vehicle speed / tighten on aim
+    // Camera FOV widening at high vehicle speed / tighten on aim + crisp firing FOV punch!
     const vehSpeed = this.activeVehicle ? Math.abs(this.activeVehicle.speed) : 0;
-    const targetFov = this.isAiming ? 44 : inVehicle ? Math.min(76, 60 + Math.max(0, vehSpeed - 8) * 0.55) : 60;
-    this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 8, rawDt);
+    const baseFov = this.isAiming ? 44 : inVehicle ? Math.min(76, 60 + Math.max(0, vehSpeed - 8) * 0.55) : 60;
+    const targetFov = baseFov + this.fovPunch;
+    this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 11, rawDt);
     this.camera.updateProjectionMatrix();
 
     if (this.shakeIntensity > 0) {
       this.camera.position.x += (Math.random() - 0.5) * this.shakeIntensity;
       this.camera.position.y += (Math.random() - 0.5) * this.shakeIntensity;
     }
+
+    // Apply snappy camera recoil kick (pitch up + horizontal flick) smoothly
+    _camTarget.y += Math.tan(this.camRecoilPitch) * targetDist * 0.9;
+    _camTarget.x += Math.cos(this.cameraYaw) * this.camRecoilYaw * targetDist;
+    _camTarget.z -= Math.sin(this.cameraYaw) * this.camRecoilYaw * targetDist;
 
     this.camera.lookAt(_camTarget);
     void _quat;
@@ -4090,6 +4716,12 @@ export class FrontierEngine {
     this.particlePool.length = 0;
     this.voxelPool.length = 0;
     this.splatterPool.length = 0;
+    for (const c of this.casingPool) {
+      this.scene.remove(c.mesh);
+      (c.mesh.material as THREE.Material).dispose();
+    }
+    this.casingPool.length = 0;
+    this.bloodSystem?.dispose();
     this.audio.dispose();
     this.textures?.dispose();
     this.renderer?.dispose();

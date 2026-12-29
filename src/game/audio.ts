@@ -215,6 +215,64 @@ export class FrontierAudio {
     this.playGunshot(false);
   }
 
+  public playDeagle() {
+    if (this.muted || !this.ctx) return;
+    const played = this.playBuffer('gunshot', 0.88, 0.78 + Math.random() * 0.06);
+    const now = this.ctx.currentTime;
+    const punch = this.ctx.createOscillator();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(190, now);
+    punch.frequency.exponentialRampToValueAtTime(42, now + 0.19);
+    const pGain = this.ctx.createGain();
+    pGain.gain.setValueAtTime(played ? 0.36 : 0.6, now);
+    pGain.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
+    punch.connect(pGain).connect(this.ctx.destination);
+    punch.start(now);
+    punch.stop(now + 0.22);
+    if (!played) this.playGunshot(false);
+  }
+
+  private lastCasingAt = 0;
+  public playShellCasing() {
+    if (this.muted || !this.ctx) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastCasingAt < 55) return;
+    this.lastCasingAt = nowMs;
+    const now = this.ctx.currentTime;
+    const base = 3900 + Math.random() * 900;
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(base, now);
+    osc.frequency.exponentialRampToValueAtTime(base * 0.88, now + 0.05);
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.03, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    osc.connect(gain).connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.065);
+  }
+
+  public playSlideRack() {
+    if (this.muted || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    // Two crisp metallic snaps: rack back + slam forward
+    [
+      { t: 0, f: 980, g: 0.075 },
+      { t: 0.095, f: 1420, g: 0.09 },
+    ].forEach(({ t, f, g }) => {
+      const osc = this.ctx!.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, now + t);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.45, now + t + 0.055);
+      const gain = this.ctx!.createGain();
+      gain.gain.setValueAtTime(g, now + t);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + t + 0.065);
+      osc.connect(gain).connect(this.ctx!.destination);
+      osc.start(now + t);
+      osc.stop(now + t + 0.07);
+    });
+  }
+
   public playImpact(strength = 1) {
     if (this.muted || !this.ctx) return;
     const nowMs = performance.now();

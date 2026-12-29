@@ -75,10 +75,11 @@ const INITIAL_HUD: GameHudState = {
 
 const WEAPONS: { id: ActiveWeapon; label: string; key: string }[] = [
   { id: 'revolver', label: 'Glock 19', key: '1' },
-  { id: 'shotgun', label: 'M870', key: '2' },
-  { id: 'repeater', label: 'M4A1', key: '3' },
-  { id: 'lasso', label: 'Grapple', key: '4' },
-  { id: 'fists', label: 'Fists', key: '5' },
+  { id: 'deagle', label: 'Deagle .50', key: '2' },
+  { id: 'shotgun', label: 'M870', key: '3' },
+  { id: 'repeater', label: 'M4A1', key: '4' },
+  { id: 'lasso', label: 'Grapple', key: '5' },
+  { id: 'fists', label: 'Fists', key: '6' },
 ];
 
 const HAT_STYLES: { id: HatStyle; label: string }[] = [
@@ -211,11 +212,13 @@ export default function App() {
             <span>
               {hud.reloading
                 ? 'Reloading…'
-                : hud.activeWeapon === 'shotgun'
-                  ? `M870 ${hud.ammo}/${hud.maxAmmo}`
-                  : hud.activeWeapon === 'repeater'
-                    ? `M4A1 ${hud.ammo}/${hud.maxAmmo}`
-                    : `Glock 19 ${hud.ammo}/${hud.maxAmmo}`}
+                : hud.activeWeapon === 'deagle'
+                  ? `Deagle .50 ${hud.ammo}/${hud.maxAmmo}`
+                  : hud.activeWeapon === 'shotgun'
+                    ? `M870 ${hud.ammo}/${hud.maxAmmo}`
+                    : hud.activeWeapon === 'repeater'
+                      ? `M4A1 ${hud.ammo}/${hud.maxAmmo}`
+                      : `Glock 19 ${hud.ammo}/${hud.maxAmmo}`}
             </span>
             <span aria-hidden="true" className="text-[#64748b]">·</span>
             <span>

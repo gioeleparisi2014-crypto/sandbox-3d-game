@@ -28,10 +28,10 @@ const VOXEL_PART_MAT = new THREE.MeshStandardMaterial({
   metalness: 0.04,
 });
 
-const COLOR_MEAT_DARK = 0x720e12;
-const COLOR_MEAT_BRIGHT = 0xb5181c;
-const COLOR_BLOOD_STAIN = 0x8f1115;
-const COLOR_BRAIN = 0xc94252;
+const COLOR_MEAT_DARK = 0x0b3a7a;
+const COLOR_MEAT_BRIGHT = 0x1d6ff2;
+const COLOR_BLOOD_STAIN = 0x0284c7;
+const COLOR_BRAIN = 0x38bdf8;
 const COLOR_BONE = 0xe8e0cb;
 const COLOR_BOOT = 0x261a12;
 const COLOR_BELT = 0x3b2416;
